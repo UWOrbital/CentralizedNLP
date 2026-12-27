@@ -1,5 +1,6 @@
 **/target/
-tools/notion-ingest/notionextract
+tools/notionpull/notionextract
+notiondata/
 *.zip
 .DS_Store
 Thumbs.db

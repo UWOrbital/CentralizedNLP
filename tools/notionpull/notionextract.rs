@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -158,16 +158,20 @@ struct SyncArgs {
     token_file: Option<PathBuf>,
 
     /// Number of concurrent async workers fetching Notion pages via MCP
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 4)]
     concurrency: usize,
 
-    /// Maximum MCP requests per minute across all workers (0 = unthrottled; Notion Plus/Free cap is 180)
-    #[arg(long, default_value_t = 170)]
+    /// Maximum MCP requests per minute across all workers (0 = unthrottled; Notion Free/Plus cap is 180)
+    #[arg(long, default_value_t = 120)]
     rate_limit: u32,
 
     /// Keep database .csv tables with all rows, but skip fetching individual database row page bodies
     #[arg(long, default_value_t = false)]
     skip_db_rows: bool,
+
+    /// Re-query database views and only re-fetch row pages whose edited timestamp changed
+    #[arg(long, default_value_t = false)]
+    refresh_dbs: bool,
 
     /// Maximum subpage recursion depth from sidebar roots
     #[arg(long, default_value_t = 8)]
@@ -200,6 +204,10 @@ struct SyncArgs {
     /// Print OAuth URL instead of auto-opening browser if login is needed
     #[arg(long, default_value_t = false)]
     no_browser: bool,
+
+    /// Print one progress line per page instead of an in-place progress bar
+    #[arg(short, long, default_value_t = false)]
+    verbose: bool,
 }
 
 #[derive(Debug, Args)]
@@ -378,6 +386,16 @@ struct ChildRef {
     id: String,
     title: String,
     data_source_url: Option<String>,
+    last_edited_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedView {
+    view_id: String,
+    data_source_url: Option<String>,
+    view_type: String,
+    has_filter: bool,
+    filter_signature: String,
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +405,9 @@ struct ParsedFetch {
     markdown: String,
     children: Vec<ChildRef>,
     data_sources: Vec<String>,
+    data_source_owners: HashMap<String, String>,
+    views: Vec<ParsedView>,
+    last_edited_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +418,7 @@ struct CrawlTask {
     expected_title: String,
     depth: usize,
     data_source_url: Option<String>,
+    expected_edited_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -414,41 +436,55 @@ struct FetchedDoc {
 struct McpCache {
     fetches: HashMap<String, String>,
     data_sources: HashMap<String, String>,
+    #[serde(default)]
+    row_edited_at: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointKind {
+    General,
+    QueryDataSource,
+    Search,
 }
 
 struct PacerState {
+    max_rpm: u32,
+    active_rpm: u32,
     next_slot: Instant,
+    next_query_slot: Instant,
+    next_search_slot: Instant,
+    window: VecDeque<Instant>,
     cooldown_until: Option<Instant>,
+    clean_streak: u32,
 }
 
 struct RatePacer {
-    min_interval: Duration,
-    burst: u32,
     state: Mutex<PacerState>,
 }
 
 impl RatePacer {
-    fn new(req_per_min: u32, burst: u32) -> Self {
-        let min_interval = if req_per_min == 0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(60.0 / f64::from(req_per_min))
-        };
+    fn new(req_per_min: u32) -> Self {
+        let now = Instant::now();
         Self {
-            min_interval,
-            burst: burst.max(1),
             state: Mutex::new(PacerState {
-                next_slot: Instant::now(),
+                max_rpm: req_per_min,
+                active_rpm: req_per_min,
+                next_slot: now,
+                next_query_slot: now,
+                next_search_slot: now,
+                window: VecDeque::new(),
                 cooldown_until: None,
+                clean_streak: 0,
             }),
         }
     }
 
-    async fn acquire(&self) {
+    async fn acquire(&self, kind: EndpointKind) {
         loop {
-            let cooldown_wait = {
+            let sleep_dur = {
                 let mut st = self.state.lock().await;
                 let now = Instant::now();
+
                 if let Some(until) = st.cooldown_until {
                     if until > now {
                         Some(until - now)
@@ -460,46 +496,418 @@ impl RatePacer {
                     None
                 }
             };
-            if let Some(d) = cooldown_wait {
+            if let Some(d) = sleep_dur {
                 tokio::time::sleep(d).await;
                 continue;
             }
 
-            if self.min_interval.is_zero() {
-                return;
-            }
-
-            let slot_wait = {
+            let wait = {
                 let mut st = self.state.lock().await;
                 let now = Instant::now();
-                let lead = self.min_interval.saturating_mul(self.burst);
-                let floor = now.checked_sub(lead).unwrap_or(now);
-                if st.next_slot < floor {
-                    st.next_slot = floor;
+                if let Some(until) = st.cooldown_until {
+                    if until > now {
+                        Some(until - now)
+                    } else {
+                        st.cooldown_until = None;
+                        Some(Duration::ZERO)
+                    }
+                } else if st.max_rpm == 0 {
+                    return;
+                } else {
+                    let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+                    while st.window.front().is_some_and(|&t| t <= cutoff) {
+                        st.window.pop_front();
+                    }
+
+                    if st.window.len() >= st.active_rpm as usize {
+                        let ready =
+                            st.window[0] + Duration::from_secs(60) + Duration::from_millis(50);
+                        Some(
+                            ready
+                                .saturating_duration_since(now)
+                                .max(Duration::from_millis(50)),
+                        )
+                    } else {
+                        let min_gap =
+                            Duration::from_secs_f64(60.0 / f64::from(st.active_rpm.max(1)));
+                        let mut ready = st.next_slot.max(now);
+                        match kind {
+                            EndpointKind::General => {}
+                            EndpointKind::QueryDataSource => {
+                                ready = ready.max(st.next_query_slot);
+                            }
+                            EndpointKind::Search => {
+                                ready = ready.max(st.next_search_slot);
+                            }
+                        }
+
+                        if ready > now {
+                            Some(ready - now)
+                        } else {
+                            // Zero-burst dispatch: advance slots from `now` so pauses never accumulate burst credit.
+                            st.next_slot = now + min_gap;
+                            match kind {
+                                EndpointKind::General => {}
+                                EndpointKind::QueryDataSource => {
+                                    st.next_query_slot = now + Duration::from_millis(500);
+                                }
+                                EndpointKind::Search => {
+                                    st.next_search_slot = now + Duration::from_millis(2_500);
+                                }
+                            }
+                            st.window.push_back(now);
+                            None
+                        }
+                    }
                 }
-                let scheduled = st.next_slot;
-                st.next_slot = scheduled + self.min_interval;
-                scheduled.saturating_duration_since(now)
             };
-            if !slot_wait.is_zero() {
-                tokio::time::sleep(slot_wait).await;
+
+            match wait {
+                Some(d) if !d.is_zero() => tokio::time::sleep(d).await,
+                Some(_) => continue,
+                None => return,
             }
-            return;
         }
     }
 
-    async fn trigger_cooldown(&self, duration: Duration) -> bool {
+    async fn on_rate_limit(&self, duration: Duration) -> (bool, u32) {
         let until = Instant::now() + duration;
         let mut st = self.state.lock().await;
-        match st.cooldown_until {
+        st.clean_streak = 0;
+        let extended = match st.cooldown_until {
             Some(existing) if existing >= until => false,
             _ => {
                 st.cooldown_until = Some(until);
                 st.next_slot = until;
+                st.next_query_slot = until;
+                st.next_search_slot = until;
+                if st.max_rpm > 0 {
+                    st.active_rpm = ((st.active_rpm * 3) / 4).max(30).min(st.active_rpm);
+                }
                 true
             }
+        };
+        (extended, st.active_rpm)
+    }
+
+    async fn on_success(&self) {
+        let mut st = self.state.lock().await;
+        if st.max_rpm == 0 || st.active_rpm >= st.max_rpm {
+            return;
+        }
+        st.clean_streak += 1;
+        if st.clean_streak >= 60 {
+            st.active_rpm = (st.active_rpm + 5).min(st.max_rpm);
+            st.clean_streak = 0;
         }
     }
+
+    fn status_snapshot(&self) -> (u32, Option<Duration>) {
+        let Ok(st) = self.state.try_lock() else {
+            return (0, None);
+        };
+        let now = Instant::now();
+        let cooldown = st
+            .cooldown_until
+            .and_then(|until| until.checked_duration_since(now));
+        (st.active_rpm, cooldown)
+    }
+
+    #[cfg(test)]
+    async fn active_rpm(&self) -> u32 {
+        self.state.lock().await.active_rpm
+    }
+}
+
+struct SyncProgress {
+    start: Instant,
+    discovered: AtomicUsize,
+    completed: AtomicUsize,
+    cache_hits: AtomicUsize,
+    csvs: AtomicUsize,
+    errors: AtomicUsize,
+    max_pages: Option<usize>,
+    last_item: std::sync::Mutex<String>,
+    tty_bar: bool,
+    render_lock: std::sync::Mutex<()>,
+}
+
+impl SyncProgress {
+    fn new(start: Instant, initial_total: usize, max_pages: Option<usize>, verbose: bool) -> Self {
+        let initial = max_pages.map_or(initial_total, |cap| initial_total.min(cap));
+        Self {
+            start,
+            discovered: AtomicUsize::new(initial),
+            completed: AtomicUsize::new(0),
+            cache_hits: AtomicUsize::new(0),
+            csvs: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            max_pages,
+            last_item: std::sync::Mutex::new(String::new()),
+            tty_bar: !verbose && io::stderr().is_terminal(),
+            render_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn add_discovered(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(cap) = self.max_pages {
+            let mut cur = self.discovered.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(count).min(cap);
+                match self.discovered.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            self.discovered.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn record_cache_hit(&self) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_done(&self, section: &str, title: &str, added: usize, has_csv: bool) {
+        self.add_discovered(added);
+        if has_csv {
+            self.csvs.fetch_add(1, Ordering::Relaxed);
+        }
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_item.lock() {
+            *guard = format!("{section}/{title}");
+        }
+    }
+
+    fn record_error(&self, title: &str) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_item.lock() {
+            *guard = format!("failed: {title}");
+        }
+    }
+
+    fn format_status(
+        &self,
+        http_requests: usize,
+        active_rpm: u32,
+        cooldown: Option<Duration>,
+    ) -> String {
+        let done = self.completed.load(Ordering::Relaxed);
+        let total = self.discovered.load(Ordering::Relaxed).max(done);
+        let cached = self.cache_hits.load(Ordering::Relaxed);
+        let csvs = self.csvs.load(Ordering::Relaxed);
+        let errs = self.errors.load(Ordering::Relaxed);
+        let elapsed = self.start.elapsed();
+        let elapsed_secs = elapsed.as_secs_f64();
+
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100)
+            .min(100);
+        let req_per_min = if elapsed_secs >= 0.5 {
+            (http_requests as f64 * 60.0 / elapsed_secs).round() as usize
+        } else {
+            0
+        };
+
+        let remaining = total.saturating_sub(done);
+        let eta = estimate_eta(remaining, done, cached, elapsed_secs, active_rpm);
+        let label = self
+            .last_item
+            .lock()
+            .map(|s| truncate_display(&s, 36))
+            .unwrap_or_default();
+
+        let bar = render_bar(done, total, 20);
+        let mut line =
+            format!("[{bar}] {done}/{total} ({pct:>3}%) | {req_per_min} req/m | cache {cached}");
+        if csvs > 0 {
+            line.push_str(&format!(" | {csvs} DBs"));
+        }
+        if errs > 0 {
+            line.push_str(&format!(" | {errs} err"));
+        }
+        if let Some(cd) = cooldown {
+            line.push_str(&format!(" | paused {}s", cd.as_secs().max(1)));
+        } else {
+            line.push_str(&format!(
+                " | {} eta {eta}",
+                format_duration_compact(elapsed)
+            ));
+        }
+        if !label.is_empty() {
+            line.push_str(&format!(" | {label}"));
+        }
+        line
+    }
+
+    fn render_tty(&self, client: &McpClient) {
+        if !self.tty_bar {
+            return;
+        }
+        let (active_rpm, cooldown) = client.pacer.status_snapshot();
+        let line = self.format_status(client.http_request_count(), active_rpm, cooldown);
+        let _guard = self.render_lock.lock();
+        let mut err = io::stderr().lock();
+        let _ = write!(err, "\r\x1b[2K{line}");
+        let _ = err.flush();
+    }
+
+    fn print_item_line(&self, client: &McpClient, section: &str, title: &str, added: usize) {
+        if self.tty_bar {
+            self.render_tty(client);
+            return;
+        }
+        let done = self.completed.load(Ordering::Relaxed);
+        let total = self.discovered.load(Ordering::Relaxed).max(done);
+        let cached = self.cache_hits.load(Ordering::Relaxed);
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100)
+            .min(100);
+        let elapsed_secs = self.start.elapsed().as_secs_f64();
+        let req_per_min = if elapsed_secs >= 0.5 {
+            (client.http_request_count() as f64 * 60.0 / elapsed_secs).round() as usize
+        } else {
+            0
+        };
+        let (active_rpm, _) = client.pacer.status_snapshot();
+        let eta = estimate_eta(
+            total.saturating_sub(done),
+            done,
+            cached,
+            elapsed_secs,
+            active_rpm,
+        );
+        println!(
+            "[{done}/{total} {pct:>3}% | {req_per_min} req/m | cache {cached} | eta {eta}] {section}/{title} (+{added} children)"
+        );
+    }
+
+    fn print_warning(&self, msg: &str) {
+        let _guard = self.render_lock.lock();
+        if self.tty_bar {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "\r\x1b[2K{msg}");
+            let _ = err.flush();
+        } else {
+            eprintln!("{msg}");
+        }
+    }
+
+    fn finish(&self, client: &McpClient) {
+        if !self.tty_bar {
+            return;
+        }
+        let (active_rpm, _) = client.pacer.status_snapshot();
+        let line = self.format_status(client.http_request_count(), active_rpm, None);
+        let _guard = self.render_lock.lock();
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "\r\x1b[2K{line}");
+        let _ = err.flush();
+    }
+}
+
+fn render_bar(done: usize, total: usize, width: usize) -> String {
+    let filled = done
+        .min(total)
+        .saturating_mul(width)
+        .checked_div(total)
+        .unwrap_or(width);
+    let mut bar = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        bar.push('█');
+    }
+    for _ in filled..width {
+        bar.push('░');
+    }
+    bar
+}
+
+fn estimate_eta(
+    remaining: usize,
+    done: usize,
+    cached: usize,
+    elapsed_secs: f64,
+    active_rpm: u32,
+) -> String {
+    if remaining == 0 {
+        return "00:00".to_owned();
+    }
+    let live_done = done.saturating_sub(cached);
+    let secs = if live_done >= 3 && elapsed_secs >= 1.0 {
+        Some((remaining as f64 / (live_done as f64 / elapsed_secs)).round() as u64)
+    } else if active_rpm > 0 {
+        Some(((remaining as f64 * 60.0) / f64::from(active_rpm)).round() as u64)
+    } else {
+        None
+    };
+    match secs {
+        Some(s) => format_duration_compact(Duration::from_secs(s)),
+        None => "--:--".to_owned(),
+    }
+}
+
+fn format_duration_compact(d: Duration) -> String {
+    let secs = d.as_secs();
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn truncate_display(text: &str, max_chars: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let count = clean.chars().count();
+    if count <= max_chars {
+        return clean;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = clean.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn eprint_notice(msg: &str) {
+    let mut err = io::stderr().lock();
+    if io::stderr().is_terminal() {
+        let _ = writeln!(err, "\r\x1b[2K{msg}");
+    } else {
+        let _ = writeln!(err, "{msg}");
+    }
+    let _ = err.flush();
+}
+
+fn render_write_progress(label: &str, done: usize, total: usize) {
+    if !io::stderr().is_terminal() || total == 0 {
+        return;
+    }
+    let pct = (done.saturating_mul(100) / total).min(100);
+    let bar = render_bar(done, total, 20);
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "\r\x1b[2K{label} [{bar}] {done}/{total} ({pct:>3}%)");
+    if done >= total {
+        let _ = writeln!(err);
+    }
+    let _ = err.flush();
 }
 
 struct McpClient {
@@ -510,6 +918,9 @@ struct McpClient {
     next_id: AtomicU64,
     oauth_store: Option<(PathBuf, Mutex<StoredOAuth>)>,
     pacer: RatePacer,
+    http_requests: AtomicUsize,
+    rate_limit_hits: AtomicUsize,
+    rows_mode_exhausted: AtomicBool,
 }
 
 #[tokio::main]
@@ -529,7 +940,23 @@ fn default_token_file() -> Result<PathBuf> {
             return Ok(PathBuf::from(xdg).join("notionextract").join("oauth.json"));
         }
     }
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return Ok(PathBuf::from(home)
+                .join(".config")
+                .join("notionextract")
+                .join("oauth.json"));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return Ok(PathBuf::from(appdata)
+                .join("notionextract")
+                .join("oauth.json"));
+        }
+    }
+    let home =
+        std::env::var("USERPROFILE").context("neither HOME, APPDATA, nor USERPROFILE is set")?;
     Ok(PathBuf::from(home)
         .join(".config")
         .join("notionextract")
@@ -544,7 +971,23 @@ fn default_cache_file() -> Result<PathBuf> {
                 .join("mcp_cache.json"));
         }
     }
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return Ok(PathBuf::from(home)
+                .join(".cache")
+                .join("notionextract")
+                .join("mcp_cache.json"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return Ok(PathBuf::from(local)
+                .join("notionextract")
+                .join("mcp_cache.json"));
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .context("neither HOME, LOCALAPPDATA, nor USERPROFILE is set")?;
     Ok(PathBuf::from(home)
         .join(".cache")
         .join("notionextract")
@@ -843,7 +1286,12 @@ $l.Start()
 $p = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
 [Console]::Out.WriteLine("PORT=$p")
 [Console]::Out.Flush()
+$deadline = (Get-Date).AddMinutes(5)
 while ($true) {
+  while (-not $l.Pending()) {
+    if ((Get-Date) -gt $deadline) { $l.Stop(); exit 1 }
+    Start-Sleep -Milliseconds 100
+  }
   $c = $l.AcceptTcpClient()
   $s = $c.GetStream()
   $buf = New-Object byte[] 8192
@@ -890,8 +1338,10 @@ async fn start_callback_listener() -> Result<(CallbackListener, u16)> {
 }
 
 async fn start_wsl_windows_callback() -> Result<(CallbackListener, u16)> {
-    // Detach stdin/stderr and pass -NonInteractive so Windows ConPTY never alters WSL TTY flags.
+    // Detach stdin/stderr, run from temp_dir (so Windows never holds an NTFS lock on the repo dir),
+    // and pass -NonInteractive so Windows ConPTY never alters WSL TTY flags.
     let mut child = TokioCommand::new("powershell.exe")
+        .current_dir(std::env::temp_dir())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1099,11 +1549,12 @@ fn is_wsl() -> bool {
 }
 
 fn open_url_in_browser(url: &str) -> Result<()> {
-    if is_wsl() {
+    if cfg!(target_os = "windows") || is_wsl() {
         // PowerShell single-quoted strings pass `&` in OAuth URLs literally without cmd.exe escaping issues.
         // Detaching all stdio prevents Windows ConPTY from corrupting the WSL terminal's ONLCR/TTY state.
         let escaped = url.replace('\'', "''");
         std::process::Command::new("powershell.exe")
+            .current_dir(std::env::temp_dir())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1129,6 +1580,70 @@ fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+struct McpErrorDetail {
+    code: Option<String>,
+    retry_after_seconds: Option<u64>,
+    reason: Option<String>,
+    message: String,
+}
+
+fn inspect_mcp_error(result: &Value) -> McpErrorDetail {
+    let text = extract_tool_text(result);
+    let err_obj = result
+        .get("structuredContent")
+        .and_then(|sc| sc.get("error"))
+        .cloned()
+        .or_else(|| extract_embedded_error_json(&text));
+
+    let code = err_obj
+        .as_ref()
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let retry_after_seconds = err_obj
+        .as_ref()
+        .and_then(|e| e.get("retry_after_seconds"))
+        .and_then(Value::as_u64);
+    let reason = err_obj
+        .as_ref()
+        .and_then(|e| {
+            e.get("rate_limit_reason")
+                .or_else(|| e.get("classification"))
+        })
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let message = err_obj
+        .as_ref()
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or(text);
+
+    McpErrorDetail {
+        code,
+        retry_after_seconds,
+        reason,
+        message,
+    }
+}
+
+fn extract_embedded_error_json(text: &str) -> Option<Value> {
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
+        return val.get("error").cloned().or(Some(val));
+    }
+    let idx = text.rfind("{\"error\"")?;
+    let val = serde_json::from_str::<Value>(&text[idx..]).ok()?;
+    val.get("error").cloned().or(Some(val))
+}
+
+fn tool_endpoint_kind(name: &str) -> EndpointKind {
+    match name {
+        "notion-query-data-sources" => EndpointKind::QueryDataSource,
+        "notion-search" | "search" => EndpointKind::Search,
+        _ => EndpointKind::General,
+    }
+}
+
 impl McpClient {
     async fn connect(
         mcp_url: String,
@@ -1136,7 +1651,6 @@ impl McpClient {
         token_file: Option<PathBuf>,
         no_browser: bool,
         rate_limit_rpm: u32,
-        burst: u32,
     ) -> Result<Self> {
         let http = build_http_client()?;
         let (access_token, oauth_store) = if let Some(tok) = explicit_token {
@@ -1166,8 +1680,23 @@ impl McpClient {
             session_id: RwLock::new(None),
             next_id: AtomicU64::new(1),
             oauth_store,
-            pacer: RatePacer::new(rate_limit_rpm, burst),
+            pacer: RatePacer::new(rate_limit_rpm),
+            http_requests: AtomicUsize::new(0),
+            rate_limit_hits: AtomicUsize::new(0),
+            rows_mode_exhausted: AtomicBool::new(false),
         })
+    }
+
+    fn http_request_count(&self) -> usize {
+        self.http_requests.load(Ordering::Relaxed)
+    }
+
+    fn rate_limit_hit_count(&self) -> usize {
+        self.rate_limit_hits.load(Ordering::Relaxed)
+    }
+
+    fn rows_mode_exhausted(&self) -> bool {
+        self.rows_mode_exhausted.load(Ordering::Relaxed)
     }
 
     async fn initialize(&self) -> Result<Vec<McpTool>> {
@@ -1182,6 +1711,7 @@ impl McpClient {
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
+                EndpointKind::General,
             )
             .await
             .context("MCP initialize handshake failed")?;
@@ -1190,7 +1720,7 @@ impl McpClient {
             .await?;
 
         let tools_val = self
-            .rpc_request("tools/list", json!({}))
+            .rpc_request("tools/list", json!({}), EndpointKind::General)
             .await
             .context("MCP tools/list failed")?;
         let tools_arr = tools_val
@@ -1203,6 +1733,7 @@ impl McpClient {
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        let kind = tool_endpoint_kind(name);
         let mut rate_wait_secs = 15u64;
         for attempt in 0..=MAX_HTTP_RETRIES {
             let result = self
@@ -1212,6 +1743,7 @@ impl McpClient {
                         "name": name,
                         "arguments": arguments
                     }),
+                    kind,
                 )
                 .await
                 .with_context(|| format!("MCP tool call `{name}` failed"))?;
@@ -1221,26 +1753,46 @@ impl McpClient {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                let msg = extract_tool_text(&result);
-                if is_rate_limit_message(&msg) && attempt < MAX_HTTP_RETRIES {
-                    let wait = Duration::from_secs(rate_wait_secs);
-                    if self.pacer.trigger_cooldown(wait).await {
-                        eprintln!(
-                            "rate limited by Notion MCP (`{name}`) — pausing all workers for {}s...",
-                            wait.as_secs()
-                        );
+                let info = inspect_mcp_error(&result);
+                if info.code.as_deref() == Some("usage_limit_reached")
+                    || info.reason.as_deref() == Some("entitlement")
+                {
+                    if name == "notion-query-data-sources" {
+                        self.rows_mode_exhausted.store(true, Ordering::Relaxed);
+                    }
+                    bail!("MCP tool `{name}` entitlement limit: {}", info.message);
+                }
+
+                let is_rl = info.code.as_deref() == Some("rate_limited")
+                    || is_rate_limit_message(&info.message);
+                if is_rl && attempt < MAX_HTTP_RETRIES {
+                    self.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+                    let wait_secs = info
+                        .retry_after_seconds
+                        .map(|s| s.saturating_add(2))
+                        .unwrap_or(rate_wait_secs);
+                    let wait = Duration::from_secs(wait_secs);
+                    let (extended, new_rpm) = self.pacer.on_rate_limit(wait).await;
+                    if extended {
+                        let reason_str = info.reason.as_deref().unwrap_or("rate_limited");
+                        eprint_notice(&format!(
+                            "rate limited by Notion MCP (`{name}`, {reason_str}) — pausing all workers for {wait_secs}s (adjusted pace: {new_rpm} req/min)..."
+                        ));
                     }
                     rate_wait_secs = (rate_wait_secs * 2).min(60);
                     continue;
                 }
-                bail!("MCP tool `{name}` returned error: {msg}");
+                bail!("MCP tool `{name}` returned error: {}", info.message);
             }
+            self.pacer.on_success().await;
             return Ok(result);
         }
         bail!("MCP tool `{name}` exhausted {MAX_HTTP_RETRIES} rate-limit retries")
     }
 
     async fn rpc_notification(&self, method: &str, params: Value) -> Result<()> {
+        self.pacer.acquire(EndpointKind::General).await;
+        self.http_requests.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -1271,7 +1823,7 @@ impl McpClient {
         Ok(())
     }
 
-    async fn rpc_request(&self, method: &str, params: Value) -> Result<Value> {
+    async fn rpc_request(&self, method: &str, params: Value, kind: EndpointKind) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -1285,7 +1837,8 @@ impl McpClient {
         let mut rate_wait_secs = 15u64;
 
         for attempt in 0..=MAX_HTTP_RETRIES {
-            self.pacer.acquire().await;
+            self.pacer.acquire(kind).await;
+            self.http_requests.fetch_add(1, Ordering::Relaxed);
             let tok = self.token.read().await.clone();
             let sid = self.session_id.read().await.clone();
             let mut req = self
@@ -1334,18 +1887,20 @@ impl McpClient {
             }
 
             if status.as_u16() == 429 && attempt < MAX_HTTP_RETRIES {
-                let wait = resp
+                self.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
+                let wait_secs = resp
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|secs| Duration::from_secs(secs.max(1)))
-                    .unwrap_or_else(|| Duration::from_secs(rate_wait_secs));
-                if self.pacer.trigger_cooldown(wait).await {
-                    eprintln!(
-                        "rate limited (HTTP 429) — pausing all workers for {}s...",
-                        wait.as_secs()
-                    );
+                    .map(|secs| secs.saturating_add(2))
+                    .unwrap_or(rate_wait_secs);
+                let wait = Duration::from_secs(wait_secs);
+                let (extended, new_rpm) = self.pacer.on_rate_limit(wait).await;
+                if extended {
+                    eprint_notice(&format!(
+                        "rate limited (HTTP 429) — pausing all workers for {wait_secs}s (adjusted pace: {new_rpm} req/min)..."
+                    ));
                 }
                 rate_wait_secs = (rate_wait_secs * 2).min(60);
                 continue;
@@ -1374,12 +1929,13 @@ impl McpClient {
                 Err(err)
                     if is_rate_limit_message(&err.to_string()) && attempt < MAX_HTTP_RETRIES =>
                 {
+                    self.rate_limit_hits.fetch_add(1, Ordering::Relaxed);
                     let wait = Duration::from_secs(rate_wait_secs);
-                    if self.pacer.trigger_cooldown(wait).await {
-                        eprintln!(
-                            "rate limited (JSON-RPC) — pausing all workers for {}s...",
-                            wait.as_secs()
-                        );
+                    let (extended, new_rpm) = self.pacer.on_rate_limit(wait).await;
+                    if extended {
+                        eprint_notice(&format!(
+                            "rate limited (JSON-RPC) — pausing all workers for {rate_wait_secs}s (adjusted pace: {new_rpm} req/min)..."
+                        ));
                     }
                     rate_wait_secs = (rate_wait_secs * 2).min(60);
                     continue;
@@ -1518,7 +2074,7 @@ async fn run_auth(args: AuthArgs) -> Result<()> {
 }
 
 async fn run_tools(args: ToolsArgs) -> Result<()> {
-    let client = McpClient::connect(args.mcp_url, args.token, args.token_file, false, 0, 1).await?;
+    let client = McpClient::connect(args.mcp_url, args.token, args.token_file, false, 0).await?;
     let tools = client.initialize().await?;
     println!(
         "Connected to Notion MCP — {} tool(s) available:\n",
@@ -1559,7 +2115,6 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
             args.token_file.clone(),
             args.no_browser,
             args.rate_limit,
-            args.concurrency.min(10) as u32,
         )
         .await?,
     );
@@ -1601,6 +2156,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
                     expected_title: root.title.clone(),
                     depth: 0,
                     data_source_url: None,
+                    expected_edited_at: None,
                 });
             }
         }
@@ -1611,7 +2167,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
     }
 
     println!(
-        "Starting Notion MCP sync with {} worker(s) (rate limit: {} req/min{}) from {} root(s)...",
+        "Starting Notion MCP sync with {} worker(s) (rate limit: {} req/min{}{}) from {} root(s)...",
         args.concurrency,
         if args.rate_limit == 0 {
             "unlimited".to_owned()
@@ -1623,9 +2179,15 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
         } else {
             ""
         },
+        if args.refresh_dbs {
+            ", refreshing DB views"
+        } else {
+            ""
+        },
         initial_queue.len()
     );
 
+    let initial_root_count = initial_queue.len();
     let queue = Arc::new(Mutex::new(initial_queue));
     let visited = Arc::new(Mutex::new(initial_visited));
     let queried_ds = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -1636,6 +2198,31 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
     let cache_writes = Arc::new(AtomicUsize::new(0));
     let notify = Arc::new(Notify::new());
     let cache_path_arc = Arc::new(cache_path.clone());
+    let progress = Arc::new(SyncProgress::new(
+        start,
+        initial_root_count,
+        args.max_pages,
+        args.verbose,
+    ));
+
+    let ticker_stop = Arc::new(AtomicBool::new(false));
+    let ticker_handle = if progress.tty_bar {
+        let p = Arc::clone(&progress);
+        let c = Arc::clone(&client);
+        let stop = Arc::clone(&ticker_stop);
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(250));
+            while !stop.load(Ordering::Relaxed) {
+                interval.tick().await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                p.render_tty(&c);
+            }
+        }))
+    } else {
+        None
+    };
 
     let worker_count = args.concurrency;
     let mut handles = Vec::with_capacity(worker_count);
@@ -1653,6 +2240,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
         let notify = Arc::clone(&notify);
         let cache = Arc::clone(&cache);
         let cache_path_arc = Arc::clone(&cache_path_arc);
+        let progress = Arc::clone(&progress);
         let fetch_tool = fetch_tool.clone();
         let query_ds_tool = query_ds_tool.clone();
         let search_tool = search_tool.clone();
@@ -1660,6 +2248,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
         let max_depth = args.max_depth;
         let max_pages = args.max_pages;
         let skip_db_rows = args.skip_db_rows;
+        let refresh_dbs = args.refresh_dbs;
 
         handles.push(tokio::spawn(async move {
             loop {
@@ -1706,6 +2295,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
                 let fetch_res = fetch_node_with_children(
                     &client,
                     &cache,
+                    &visited,
                     &queried_ds,
                     &fetch_tool,
                     query_ds_tool.as_ref(),
@@ -1713,6 +2303,8 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
                     &task,
                     &base_url,
                     skip_db_rows,
+                    refresh_dbs,
+                    &progress,
                 )
                 .await;
 
@@ -1734,29 +2326,29 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
                                         expected_title: child.title,
                                         depth: task.depth + 1,
                                         data_source_url: child.data_source_url,
+                                        expected_edited_at: child.last_edited_at,
                                     });
                                     added += 1;
                                 }
                             }
                         }
 
-                        println!(
-                            "[{count_now}] {}/{} (+{added} children)",
-                            doc.section, doc.title
-                        );
+                        progress.record_done(&doc.section, &doc.title, added, doc.csv.is_some());
+                        progress.print_item_line(&client, &doc.section, &doc.title, added);
                         docs.lock().await.push(doc);
 
-                        // Checkpoint cache every 25 pages so interrupted syncs resume without re-fetching.
-                        if cache_writes.fetch_add(1, Ordering::Relaxed) % 25 == 24 {
+                        // Checkpoint cache every 15 pages so interrupted syncs resume without re-fetching.
+                        if cache_writes.fetch_add(1, Ordering::Relaxed) % 15 == 14 {
                             let c = cache.lock().await;
                             let _ = save_mcp_cache(&cache_path_arc, &c);
                         }
                     }
                     Err(err) => {
-                        eprintln!(
+                        progress.record_error(&task.expected_title);
+                        progress.print_warning(&format!(
                             "warning: failed to fetch {} ({}): {err}",
                             task.expected_title, task.id
-                        );
+                        ));
                         errors
                             .lock()
                             .await
@@ -1773,6 +2365,12 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
     for h in handles {
         let _ = h.await;
     }
+
+    ticker_stop.store(true, Ordering::Relaxed);
+    if let Some(th) = ticker_handle {
+        let _ = th.await;
+    }
+    progress.finish(&client);
 
     {
         let c = cache.lock().await;
@@ -1796,6 +2394,8 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
         !args.no_clean,
         start,
         &sync_errors,
+        client.http_request_count(),
+        client.rate_limit_hit_count(),
     )
 }
 
@@ -1803,6 +2403,7 @@ async fn run_sync(args: SyncArgs) -> Result<()> {
 async fn fetch_node_with_children(
     client: &McpClient,
     cache: &Mutex<McpCache>,
+    visited: &Mutex<HashSet<String>>,
     queried_ds: &Mutex<HashSet<String>>,
     fetch_tool: &str,
     query_ds_tool: Option<&McpTool>,
@@ -1810,9 +2411,37 @@ async fn fetch_node_with_children(
     task: &CrawlTask,
     base_url: &str,
     skip_db_rows: bool,
+    refresh_dbs: bool,
+    progress: &SyncProgress,
 ) -> Result<(FetchedDoc, Vec<ChildRef>)> {
-    let raw_text = fetch_cached_text(client, cache, fetch_tool, &task.id).await?;
+    let force_refetch = if refresh_dbs {
+        if let Some(ref edited) = task.expected_edited_at {
+            cache.lock().await.row_edited_at.get(&task.id) != Some(edited)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let (raw_text, was_cached) =
+        fetch_cached_text(client, cache, fetch_tool, &task.id, force_refetch).await?;
+    if was_cached {
+        progress.record_cache_hit();
+    }
     let mut parsed = parse_notion_fetch_output(&raw_text, &task.id);
+
+    if let Some(edited) = task
+        .expected_edited_at
+        .as_ref()
+        .or(parsed.last_edited_at.as_ref())
+    {
+        cache
+            .lock()
+            .await
+            .row_edited_at
+            .insert(task.id.clone(), edited.clone());
+    }
 
     let mut all_ds = parsed.data_sources.clone();
     if let Some(ref ds) = task.data_source_url {
@@ -1823,6 +2452,13 @@ async fn fetch_node_with_children(
 
     let mut csv_output: Option<String> = None;
     for ds_url in all_ds {
+        // Skip linked views pointing to an owning database that is already queued or visited.
+        if let Some(owner_id) = parsed.data_source_owners.get(&ds_url) {
+            if owner_id != &task.id && visited.lock().await.contains(owner_id) {
+                continue;
+            }
+        }
+
         let should_query = {
             let mut set = queried_ds.lock().await;
             set.insert(ds_url.clone())
@@ -1831,20 +2467,23 @@ async fn fetch_node_with_children(
             continue;
         }
 
-        if let Ok(ds_text) = fetch_cached_text(client, cache, fetch_tool, &ds_url).await {
-            let ds_parsed = parse_notion_fetch_output(&ds_text, &task.id);
-            if !skip_db_rows {
-                for ch in ds_parsed.children {
-                    if !parsed.children.iter().any(|existing| existing.id == ch.id) {
-                        parsed.children.push(ch);
-                    }
-                }
-            }
-        }
-
-        if let Ok((row_refs, maybe_csv)) =
-            query_data_source_rows(client, cache, query_ds_tool, search_tool, &ds_url).await
+        let selected_views = select_views_for_data_source(&parsed.views, &ds_url);
+        let mut got_rows = false;
+        if let Ok((row_refs, maybe_csv)) = query_data_source_rows(
+            client,
+            cache,
+            query_ds_tool,
+            search_tool,
+            &task.id,
+            &ds_url,
+            &selected_views,
+            refresh_dbs,
+        )
+        .await
         {
+            if !row_refs.is_empty() || maybe_csv.is_some() {
+                got_rows = true;
+            }
             if csv_output.is_none() {
                 csv_output = maybe_csv;
             }
@@ -1852,6 +2491,22 @@ async fn fetch_node_with_children(
                 for ch in row_refs {
                     if !parsed.children.iter().any(|existing| existing.id == ch.id) {
                         parsed.children.push(ch);
+                    }
+                }
+            }
+        }
+
+        // Only fetch the `collection://` entity itself if the DB page had no `<view>` blocks and querying returned nothing.
+        if !got_rows && selected_views.is_empty() {
+            if let Ok((ds_text, _)) =
+                fetch_cached_text(client, cache, fetch_tool, &ds_url, false).await
+            {
+                let ds_parsed = parse_notion_fetch_output(&ds_text, &task.id);
+                if !skip_db_rows {
+                    for ch in ds_parsed.children {
+                        if !parsed.children.iter().any(|existing| existing.id == ch.id) {
+                            parsed.children.push(ch);
+                        }
                     }
                 }
             }
@@ -1883,9 +2538,12 @@ async fn fetch_cached_text(
     cache: &Mutex<McpCache>,
     fetch_tool: &str,
     target_id: &str,
-) -> Result<String> {
-    if let Some(hit) = cache.lock().await.fetches.get(target_id).cloned() {
-        return Ok(hit);
+    force_refresh: bool,
+) -> Result<(String, bool)> {
+    if !force_refresh {
+        if let Some(hit) = cache.lock().await.fetches.get(target_id).cloned() {
+            return Ok((hit, true));
+        }
     }
     let fetch_arg = if target_id.contains("://") {
         target_id.to_owned()
@@ -1915,18 +2573,86 @@ async fn fetch_cached_text(
         .await
         .fetches
         .insert(target_id.to_owned(), text.clone());
-    Ok(text)
+    Ok((text, false))
 }
 
+fn extract_tool_json(result: &Value) -> Option<Value> {
+    if let Some(sc) = result.get("structuredContent").filter(|v| v.is_object()) {
+        return Some(sc.clone());
+    }
+    serde_json::from_str::<Value>(&extract_tool_text(result)).ok()
+}
+
+fn view_type_rank(view_type: &str) -> u8 {
+    match view_type {
+        "table" => 0,
+        "list" => 1,
+        "board" => 2,
+        "calendar" => 3,
+        "gallery" => 4,
+        "timeline" => 5,
+        _ => 6,
+    }
+}
+
+fn select_views_for_data_source(views: &[ParsedView], ds_url: &str) -> Vec<String> {
+    let mut matching: Vec<&ParsedView> = views
+        .iter()
+        .filter(|v| v.data_source_url.as_deref() == Some(ds_url))
+        .collect();
+    if matching.is_empty() {
+        matching = views.iter().collect();
+    }
+    if matching.is_empty() {
+        return Vec::new();
+    }
+
+    let non_chart: Vec<&ParsedView> = matching
+        .iter()
+        .copied()
+        .filter(|v| v.view_type != "chart")
+        .collect();
+    let pool = if non_chart.is_empty() {
+        matching
+    } else {
+        non_chart
+    };
+
+    if let Some(best_unfiltered) = pool
+        .iter()
+        .copied()
+        .filter(|v| !v.has_filter)
+        .min_by_key(|v| view_type_rank(&v.view_type))
+    {
+        return vec![best_unfiltered.view_id.clone()];
+    }
+
+    // Every saved view is filtered (e.g., Progress + Completed); union distinct filter sets to avoid missing rows.
+    let mut seen_sigs = HashSet::new();
+    let mut picked = Vec::new();
+    for v in pool {
+        if seen_sigs.insert(v.filter_signature.clone()) {
+            picked.push(v.view_id.clone());
+        }
+    }
+    picked
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn query_data_source_rows(
     client: &McpClient,
     cache: &Mutex<McpCache>,
     query_ds_tool: Option<&McpTool>,
     search_tool: Option<&McpTool>,
+    db_id: &str,
     ds_url: &str,
+    selected_view_ids: &[String],
+    refresh_dbs: bool,
 ) -> Result<(Vec<ChildRef>, Option<String>)> {
-    if let Some(hit) = cache.lock().await.data_sources.get(ds_url).cloned() {
-        return Ok(parse_data_source_query_output(&hit));
+    if !refresh_dbs {
+        if let Some(hit) = cache.lock().await.data_sources.get(ds_url).cloned() {
+            return Ok(parse_data_source_query_output(&hit));
+        }
     }
 
     if let Some(tool) = query_ds_tool {
@@ -1936,79 +2662,106 @@ async fn query_data_source_rows(
             .and_then(Value::as_object);
         let uses_data_wrapper = props.is_some_and(|p| p.contains_key("data"));
 
-        let mut all_rows: Vec<Value> = Vec::new();
-        let mut raw_chunks: Vec<String> = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut succeeded = false;
-        let mut complete = true;
-
-        for _ in 0..50 {
-            let mut inner = serde_json::Map::new();
-            inner.insert("mode".to_owned(), json!("rows"));
-            inner.insert("data_source_url".to_owned(), json!(ds_url));
-            inner.insert("limit".to_owned(), json!(100));
-            if let Some(ref c) = cursor {
-                inner.insert("start_cursor".to_owned(), json!(c));
-            }
-            let args = if uses_data_wrapper {
-                json!({ "data": Value::Object(inner) })
-            } else {
-                Value::Object(inner)
-            };
-
-            let res = match client.call_tool(&tool.name, args).await {
-                Ok(r) => r,
-                Err(_) => {
-                    complete = false;
-                    break;
-                }
-            };
-            succeeded = true;
-            let text = extract_tool_text(&res);
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(arr) = val
-                    .get("results")
-                    .or_else(|| val.get("rows"))
-                    .and_then(Value::as_array)
-                {
-                    all_rows.extend(arr.iter().cloned());
-                } else {
-                    raw_chunks.push(text);
-                }
-                let next = val
-                    .get("next_cursor")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
-                let has_more = val
-                    .get("has_more")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(next.is_some());
-                if has_more && next.is_some() {
-                    cursor = next;
-                    continue;
-                }
-            } else {
-                raw_chunks.push(text);
-            }
-            break;
-        }
-
-        if succeeded {
-            let combined = if !all_rows.is_empty() {
-                json!({ "results": all_rows }).to_string()
-            } else {
-                raw_chunks.join("\n")
-            };
-            // Only cache complete pagination results so truncated responses never stick in cache.
-            if complete {
+        // Prefer `mode: "view"` using saved database views: Notion Free/Plus plans enforce an hourly
+        // workspace entitlement cap (`usage_limit_reached`) on `rows`/SQL mode, whereas `view` mode
+        // is unrestricted and returns `next_cursor` for complete pagination past 100 rows.
+        if !selected_view_ids.is_empty() {
+            if let Some(combined) = query_via_saved_views(
+                client,
+                &tool.name,
+                uses_data_wrapper,
+                db_id,
+                selected_view_ids,
+            )
+            .await
+            {
                 cache
                     .lock()
                     .await
                     .data_sources
                     .insert(ds_url.to_owned(), combined.clone());
+                return Ok(parse_data_source_query_output(&combined));
             }
-            return Ok(parse_data_source_query_output(&combined));
+        }
+
+        // Fall back to `mode: "rows"` only when no saved view is available and the entitlement quota is open.
+        if !client.rows_mode_exhausted() {
+            let mut all_rows: Vec<Value> = Vec::new();
+            let mut raw_chunks: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut succeeded = false;
+            let mut complete = true;
+
+            for _ in 0..100 {
+                let mut inner = serde_json::Map::new();
+                inner.insert("mode".to_owned(), json!("rows"));
+                inner.insert("data_source_url".to_owned(), json!(ds_url));
+                inner.insert("limit".to_owned(), json!(100));
+                if let Some(ref c) = cursor {
+                    inner.insert("start_cursor".to_owned(), json!(c));
+                }
+                let args = if uses_data_wrapper {
+                    json!({ "data": Value::Object(inner) })
+                } else {
+                    Value::Object(inner)
+                };
+
+                let res = match client.call_tool(&tool.name, args).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
+                };
+                succeeded = true;
+                if let Some(val) = extract_tool_json(&res) {
+                    if let Some(arr) = val
+                        .get("results")
+                        .or_else(|| val.get("rows"))
+                        .and_then(Value::as_array)
+                    {
+                        all_rows.extend(arr.iter().cloned());
+                    } else {
+                        raw_chunks.push(extract_tool_text(&res));
+                    }
+                    let next = val
+                        .get("next_cursor")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let has_more = val
+                        .get("has_more")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(next.is_some());
+                    if has_more && next.is_some() {
+                        cursor = next;
+                        continue;
+                    }
+                    if has_more && next.is_none() {
+                        complete = false;
+                    }
+                } else {
+                    raw_chunks.push(extract_tool_text(&res));
+                }
+                break;
+            }
+
+            if succeeded {
+                let combined = if !all_rows.is_empty() {
+                    json!({ "results": all_rows }).to_string()
+                } else {
+                    raw_chunks.join("\n")
+                };
+                // Only cache complete pagination results so truncated responses never stick in cache.
+                if complete {
+                    cache
+                        .lock()
+                        .await
+                        .data_sources
+                        .insert(ds_url.to_owned(), combined.clone());
+                }
+                return Ok(parse_data_source_query_output(&combined));
+            }
         }
     }
 
@@ -2043,6 +2796,104 @@ async fn query_data_source_rows(
     Ok((Vec::new(), None))
 }
 
+async fn query_via_saved_views(
+    client: &McpClient,
+    tool_name: &str,
+    uses_data_wrapper: bool,
+    db_id: &str,
+    view_ids: &[String],
+) -> Option<String> {
+    let mut merged_rows: Vec<Value> = Vec::new();
+    let mut seen_row_ids: HashSet<String> = HashSet::new();
+    let mut any_succeeded = false;
+    let mut all_complete = true;
+
+    for view_id in view_ids {
+        let view_url = format!("https://www.notion.so/{db_id}?v={view_id}");
+        let mut cursor: Option<String> = None;
+
+        for page_idx in 0..100 {
+            let mut inner = serde_json::Map::new();
+            inner.insert("mode".to_owned(), json!("view"));
+            inner.insert("view_url".to_owned(), json!(view_url));
+            inner.insert("page_size".to_owned(), json!(100));
+            inner.insert("archive_status".to_owned(), json!("active"));
+            inner.insert("filter_properties".to_owned(), json!("all"));
+            if let Some(ref c) = cursor {
+                inner.insert("start_cursor".to_owned(), json!(c));
+            }
+            let args = if uses_data_wrapper {
+                json!({ "data": Value::Object(inner) })
+            } else {
+                Value::Object(inner)
+            };
+
+            let res = match client.call_tool(tool_name, args).await {
+                Ok(r) => r,
+                Err(_) => {
+                    all_complete = false;
+                    break;
+                }
+            };
+            let Some(val) = extract_tool_json(&res) else {
+                all_complete = false;
+                break;
+            };
+            any_succeeded = true;
+
+            if let Some(arr) = val
+                .get("results")
+                .or_else(|| val.get("rows"))
+                .and_then(Value::as_array)
+            {
+                for row in arr {
+                    let row_key = row
+                        .get("url")
+                        .or_else(|| row.get("id"))
+                        .and_then(Value::as_str)
+                        .and_then(extract_notion_id_from_url_or_str);
+                    match row_key {
+                        Some(id) => {
+                            if seen_row_ids.insert(id) {
+                                merged_rows.push(row.clone());
+                            }
+                        }
+                        None => merged_rows.push(row.clone()),
+                    }
+                }
+            }
+
+            let next = val
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let has_more = val
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(next.is_some());
+            if has_more && next.is_some() {
+                if page_idx == 99 {
+                    all_complete = false;
+                    break;
+                }
+                cursor = next;
+                continue;
+            }
+            if has_more && next.is_none() {
+                all_complete = false;
+            }
+            break;
+        }
+    }
+
+    if any_succeeded && all_complete {
+        Some(json!({ "results": merged_rows }).to_string())
+    } else {
+        None
+    }
+}
+
 fn pick_tool<'a>(tools: &'a [McpTool], preferred: &[&str]) -> Option<&'a McpTool> {
     for name in preferred {
         if let Some(t) = tools.iter().find(|t| t.name == *name) {
@@ -2055,6 +2906,7 @@ fn pick_tool<'a>(tools: &'a [McpTool], preferred: &[&str]) -> Option<&'a McpTool
 fn parse_notion_fetch_output(raw_text: &str, self_id: &str) -> ParsedFetch {
     let mut title: Option<String> = None;
     let mut url: Option<String> = None;
+    let mut last_edited_at: Option<String> = None;
     let body_text: String;
 
     if let Ok(val) = serde_json::from_str::<Value>(raw_text) {
@@ -2067,6 +2919,12 @@ fn parse_notion_fetch_output(raw_text: &str, self_id: &str) -> ParsedFetch {
         url = val
             .get("url")
             .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        last_edited_at = val
+            .get("page_last_edited_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         body_text = val
             .get("text")
@@ -2089,6 +2947,8 @@ fn parse_notion_fetch_output(raw_text: &str, self_id: &str) -> ParsedFetch {
         .into_iter()
         .filter(|ds| !child_ds_urls.contains(ds.as_str()))
         .collect();
+    let data_source_owners = extract_data_source_owners(&body_text);
+    let views = extract_notion_views(&body_text);
 
     let cleaned_md = extract_clean_markdown(&body_text);
     if title.is_none() {
@@ -2101,7 +2961,147 @@ fn parse_notion_fetch_output(raw_text: &str, self_id: &str) -> ParsedFetch {
         markdown: cleaned_md,
         children,
         data_sources,
+        data_source_owners,
+        views,
+        last_edited_at,
     }
+}
+
+fn extract_data_source_owners(text: &str) -> HashMap<String, String> {
+    let mut owners = HashMap::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find("<data-source ") {
+        let after = &rest[idx..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end + 1];
+        if let (Some(ds_url), Some(db_url)) = (
+            extract_xml_attr(tag, "url"),
+            extract_xml_attr(tag, "database-url"),
+        ) {
+            if let Some(owner_id) = extract_notion_id_from_url_or_str(&db_url) {
+                owners.insert(ds_url, owner_id);
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    owners
+}
+
+fn extract_notion_views(text: &str) -> Vec<ParsedView> {
+    let mut views = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = text;
+
+    while let Some(idx) = rest.find("<view ") {
+        let after = &rest[idx..];
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        let open_tag = &after[..open_end + 1];
+        let after_open = &after[open_end + 1..];
+        let (body, advance) = if open_tag.ends_with("/>") {
+            ("", open_end + 1)
+        } else if let Some(close_rel) = after_open.find("</view>") {
+            (
+                after_open[..close_rel].trim(),
+                open_end + 1 + close_rel + "</view>".len(),
+            )
+        } else {
+            ("", open_end + 1)
+        };
+
+        if let Some(raw_url) = extract_xml_attr(open_tag, "url") {
+            let id_source = raw_url.strip_prefix("view://").unwrap_or(&raw_url);
+            if let Some(view_id) = normalize_notion_id(id_source) {
+                if seen.insert(view_id.clone()) {
+                    let parsed_body = serde_json::from_str::<Value>(body).ok();
+                    let data_source_url = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("dataSourceUrl"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let view_type = parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let filter_parts = parsed_body.as_ref().map(|v| {
+                        let f = v.get("filter").filter(|x| !x.is_null());
+                        let af = v.get("advancedFilter").filter(|x| !x.is_null());
+                        let sf = v
+                            .get("simpleFilters")
+                            .filter(|x| x.as_array().is_some_and(|a| !a.is_empty()));
+                        let has_f = f.is_some() || af.is_some() || sf.is_some();
+                        let sig = json!({ "f": f, "af": af, "sf": sf }).to_string();
+                        (has_f, sig)
+                    });
+                    let (has_filter, filter_signature) =
+                        filter_parts.unwrap_or((false, String::new()));
+
+                    views.push(ParsedView {
+                        view_id,
+                        data_source_url,
+                        view_type,
+                        has_filter,
+                        filter_signature,
+                    });
+                }
+            }
+        }
+
+        rest = &after[advance..];
+    }
+
+    views
+}
+
+fn extract_row_title(obj: &serde_json::Map<String, Value>) -> String {
+    for key in [
+        "title",
+        "Name",
+        "name",
+        "Doc name",
+        "Task",
+        "Part Name",
+        "Project name",
+        "Item",
+        "Title",
+        "Meeting",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return s.to_owned();
+        }
+    }
+    "Untitled".to_owned()
+}
+
+fn extract_row_edited_at(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in [
+        "Last edited time",
+        "Last Edited Time",
+        "Last updated time",
+        "Last Edited",
+        "last_edited_time",
+        "Updated",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
 }
 
 fn parse_data_source_query_output(raw_text: &str) -> (Vec<ChildRef>, Option<String>) {
@@ -2138,19 +3138,11 @@ fn parse_data_source_query_output(raw_text: &str) -> (Vec<ChildRef>, Option<Stri
                     if let Some(u) = candidate_url {
                         if let Some(id) = extract_notion_id_from_url_or_str(u) {
                             if seen.insert(id.clone()) {
-                                let title = obj
-                                    .get("title")
-                                    .or_else(|| obj.get("Name"))
-                                    .or_else(|| obj.get("name"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Untitled")
-                                    .to_owned();
                                 refs.push(ChildRef {
                                     id,
-                                    title,
+                                    title: extract_row_title(obj),
                                     data_source_url: None,
+                                    last_edited_at: extract_row_edited_at(obj),
                                 });
                             }
                         }
@@ -2269,15 +3261,17 @@ fn extract_notion_child_tags(text: &str, self_id: &str) -> Vec<ChildRef> {
         if let Some(ref u) = url_attr {
             if let Some(id) = extract_notion_id_from_url_or_str(u) {
                 if id != self_id && seen.insert(id.clone()) {
-                    let title = if inner_text.is_empty() {
+                    let cleaned_inner = strip_inline_html_tags(&inner_text);
+                    let title = if cleaned_inner.is_empty() {
                         extract_xml_attr(open_tag, "title").unwrap_or_else(|| "Untitled".to_owned())
                     } else {
-                        inner_text
+                        cleaned_inner
                     };
                     children.push(ChildRef {
                         id,
                         title,
                         data_source_url: ds_attr,
+                        last_edited_at: None,
                     });
                 }
             }
@@ -2287,6 +3281,36 @@ fn extract_notion_child_tags(text: &str, self_id: &str) -> Vec<ChildRef> {
     }
 
     children
+}
+
+fn strip_inline_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(close_rel) = input[i..].find('>') {
+                let inner = input[i + 1..i + close_rel].trim();
+                let name = inner
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/');
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "b" | "i" | "u" | "s" | "em" | "strong" | "code" | "span" | "a" | "mark"
+                ) {
+                    i += close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = input[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn extract_collection_urls(text: &str) -> Vec<String> {
@@ -2409,6 +3433,7 @@ fn save_mcp_cache(path: &Path, cache: &McpCache) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_synced_docs(
     mut docs: Vec<FetchedDoc>,
     sidebar: &SidebarMap,
@@ -2417,6 +3442,8 @@ fn write_synced_docs(
     clean: bool,
     start: Instant,
     errors: &[String],
+    http_requests: usize,
+    rate_limit_hits: usize,
 ) -> Result<()> {
     docs.sort_by(|a, b| {
         (&a.section, &a.parent_rel_dir, &a.title, &a.id).cmp(&(
@@ -2499,7 +3526,8 @@ fn write_synced_docs(
         })
         .collect();
 
-    for (item, final_md, link_count) in rendered {
+    let total_docs = rendered.len();
+    for (idx, (item, final_md, link_count)) in rendered.into_iter().enumerate() {
         let md_dest = out_dir.join(&item.md_path);
         if let Some(parent) = md_dest.parent() {
             if created_dirs.insert(parent.to_path_buf()) {
@@ -2534,6 +3562,10 @@ fn write_synced_docs(
                 kind: "database",
             });
         }
+
+        if total_docs >= 20 && ((idx + 1) % 10 == 0 || idx + 1 == total_docs) {
+            render_write_progress("Writing synced files", idx + 1, total_docs);
+        }
     }
 
     let section_order: Vec<String> = sidebar.sections.iter().map(|s| s.name.clone()).collect();
@@ -2546,7 +3578,7 @@ fn write_synced_docs(
 
     let elapsed_ms = start.elapsed().as_millis();
     println!(
-        "Synced into {} via Notion MCP in {elapsed_ms} ms: {pages} pages, {csvs} CSVs, {total_links_rewritten} links rewritten",
+        "Synced into {} via Notion MCP in {elapsed_ms} ms: {pages} pages, {csvs} CSVs, {total_links_rewritten} links rewritten ({http_requests} HTTP calls, {rate_limit_hits} rate-limit events)",
         out_dir.display()
     );
     if !errors.is_empty() {
@@ -2622,7 +3654,7 @@ fn rewrite_mcp_prose(
 
         if bytes[i] == b'<' {
             let rest = &prose[i..];
-            for tag in ["page", "database", "mention-page"] {
+            for tag in ["page", "database", "mention-page", "mention"] {
                 let prefix = format!("<{tag} ");
                 if rest.starts_with(&prefix) {
                     if let Some(open_end) = rest.find('>') {
@@ -2636,7 +3668,7 @@ fn rewrite_mcp_prose(
                         } else {
                             let after = &rest[open_end + 1..];
                             after.find(&close_tag).map(|c_rel| {
-                                let lbl = after[..c_rel].trim().to_owned();
+                                let lbl = strip_inline_html_tags(after[..c_rel].trim());
                                 (open_end + 1 + c_rel + close_tag.len(), lbl)
                             })
                         };
@@ -2783,7 +3815,8 @@ fn run_ingest(cli: IngestArgs) -> Result<()> {
     let mut total_links_rewritten = 0usize;
     let mut records = Vec::with_capacity(prepared.len());
 
-    for item in prepared {
+    let total_prepared = prepared.len();
+    for (idx, item) in prepared.into_iter().enumerate() {
         let dest = cli.out.join(&item.rel_path);
         if let Some(parent) = dest.parent() {
             if created_dirs.insert(parent.to_path_buf()) {
@@ -2801,6 +3834,10 @@ fn run_ingest(cli: IngestArgs) -> Result<()> {
             _ => assets += 1,
         }
         records.push(item.record);
+
+        if total_prepared >= 20 && ((idx + 1) % 10 == 0 || idx + 1 == total_prepared) {
+            render_write_progress("Writing ingested files", idx + 1, total_prepared);
+        }
     }
 
     let index_md = build_index_md(&records, &section_order, workspace);
@@ -2910,7 +3947,7 @@ fn load_sidebar_map(explicit: Option<&Path>) -> Result<Option<SidebarMap>> {
     }
 
     let mut candidates = vec![
-        PathBuf::from("tools/notion-ingest/sidebar_map.json"),
+        PathBuf::from("tools/notionpull/sidebar_map.json"),
         PathBuf::from("sidebar_map.json"),
     ];
     if let Ok(exe) = std::env::current_exe() {
@@ -4308,17 +5345,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_rate_limit_errors_and_shares_pacer_cooldown() {
+    async fn detects_rate_limit_errors_and_adapts_pacer_without_bursts() {
         assert!(is_rate_limit_message("Rate limited: too many requests"));
         assert!(is_rate_limit_message("HTTP 429 received"));
         assert!(!is_rate_limit_message("Page not found"));
 
-        let pacer = RatePacer::new(0, 1);
-        assert!(pacer.trigger_cooldown(Duration::from_millis(60)).await);
-        assert!(!pacer.trigger_cooldown(Duration::from_millis(10)).await);
+        let pacer = RatePacer::new(120);
+        let (extended, stepped) = pacer.on_rate_limit(Duration::from_millis(60)).await;
+        assert!(extended);
+        assert_eq!(stepped, 90);
+        assert_eq!(pacer.active_rpm().await, 90);
+
+        let (extended2, _) = pacer.on_rate_limit(Duration::from_millis(10)).await;
+        assert!(!extended2);
         let t0 = Instant::now();
-        pacer.acquire().await;
+        pacer.acquire(EndpointKind::General).await;
         assert!(t0.elapsed() >= Duration::from_millis(45));
+
+        // Verify zero-burst spacing: waiting longer than min_interval must not grant burst credit.
+        let smooth = RatePacer::new(1_200); // 50ms min gap
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        smooth.acquire(EndpointKind::General).await;
+        let t1 = Instant::now();
+        smooth.acquire(EndpointKind::General).await;
+        assert!(t1.elapsed() >= Duration::from_millis(35));
+    }
+
+    #[test]
+    fn parses_structured_mcp_rate_and_entitlement_errors() {
+        let entitlement = json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "Your workspace reached its limit" }],
+            "structuredContent": {
+                "error": {
+                    "code": "usage_limit_reached",
+                    "classification": "entitlement",
+                    "message": "Query Data Source limit reached",
+                    "retry_after_seconds": 2408
+                }
+            }
+        });
+        let info = inspect_mcp_error(&entitlement);
+        assert_eq!(info.code.as_deref(), Some("usage_limit_reached"));
+        assert_eq!(info.reason.as_deref(), Some("entitlement"));
+        assert_eq!(info.retry_after_seconds, Some(2408));
+
+        let embedded = json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": "Rate limited\n\n{\"error\":{\"code\":\"rate_limited\",\"rate_limit_reason\":\"workspace_limit\",\"retry_after_seconds\":12,\"message\":\"slow down\"}}"
+            }]
+        });
+        let info2 = inspect_mcp_error(&embedded);
+        assert_eq!(info2.code.as_deref(), Some("rate_limited"));
+        assert_eq!(info2.reason.as_deref(), Some("workspace_limit"));
+        assert_eq!(info2.retry_after_seconds, Some(12));
+    }
+
+    #[test]
+    fn selects_unfiltered_table_view_or_unions_distinct_filtered_views() {
+        let db_text = r#"
+<database url="https://app.notion.com/p/f08be679a9af44e2b805209831ac97c0">
+<data-source url="collection://aaaa1111-2222-3333-4444-555566667777" database-url="https://app.notion.com/p/f08be679a9af44e2b805209831ac97c0">
+<views>
+<view url="view://11111111-1111-1111-1111-111111111111">{"dataSourceUrl":"collection://aaaa1111-2222-3333-4444-555566667777","type":"table","simpleFilters":[{"id":"f1"}]}</view>
+<view url="view://22222222-2222-2222-2222-222222222222">{"dataSourceUrl":"collection://aaaa1111-2222-3333-4444-555566667777","type":"board"}</view>
+<view url="view://33333333-3333-3333-3333-333333333333">{"dataSourceUrl":"collection://aaaa1111-2222-3333-4444-555566667777","type":"table"}</view>
+</views>
+</database>
+"#;
+        let views = extract_notion_views(db_text);
+        assert_eq!(views.len(), 3);
+        let picked = select_views_for_data_source(
+            &views,
+            "collection://aaaa1111-2222-3333-4444-555566667777",
+        );
+        assert_eq!(picked, vec!["33333333333333333333333333333333".to_owned()]);
+
+        let filtered_only = r#"
+<view url="view://aaaa1111-1111-1111-1111-111111111111">{"dataSourceUrl":"collection://bbbb","type":"board","simpleFilters":[{"property":"Status","value":"WIP"}]}</view>
+<view url="view://bbbb2222-2222-2222-2222-222222222222">{"dataSourceUrl":"collection://bbbb","type":"board","simpleFilters":[{"property":"Status","value":"WIP"}]}</view>
+<view url="view://cccc3333-3333-3333-3333-333333333333">{"dataSourceUrl":"collection://bbbb","type":"table","simpleFilters":[{"property":"Status","value":"Done"}]}</view>
+"#;
+        let fviews = extract_notion_views(filtered_only);
+        let unioned = select_views_for_data_source(&fviews, "collection://bbbb");
+        assert_eq!(
+            unioned,
+            vec![
+                "aaaa1111111111111111111111111111".to_owned(),
+                "cccc3333333333333333333333333333".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -4341,13 +5459,14 @@ data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",
         let raw = json!({
             "title": "Software Home",
             "url": "https://www.notion.so/3d78a26d7677806da37bd1e6967daf9d",
-            "text": "<page url=\"https://www.notion.so/3d78a26d7677806da37bd1e6967daf9d\"><content># Software Home\n\n<page url=\"https://www.notion.so/3d78a26d76778058a405fc0b1c1d416e\">Software Wiki</page>\n<database url=\"https://www.notion.so/3d78a26d767780a88ac3e760c71eefbf\" data-source-url=\"collection://aaaa1111-2222-3333-4444-555566667777\">SW Meeting Minutes</database>\nSee [Wiki](https://app.notion.com/p/uworbital/Software-Wiki-3d78a26d76778058a405fc0b1c1d416e#setup).\n```\n<page url=\"https://www.notion.so/3d78a26d76778058a405fc0b1c1d416e\">Keep Literal</page>\n```\n</content></page>"
+            "text": "<page url=\"https://www.notion.so/3d78a26d7677806da37bd1e6967daf9d\"><content># Software Home\n\n<page url=\"https://www.notion.so/3d78a26d76778058a405fc0b1c1d416e\">\n<b>Software Wiki</b>\n</page>\n<database url=\"https://www.notion.so/3d78a26d767780a88ac3e760c71eefbf\" data-source-url=\"collection://aaaa1111-2222-3333-4444-555566667777\">SW Meeting Minutes</database>\n<mention url=\"https://app.notion.com/p/3d78a26d767780a88ac3e760c71eefbf\" type=\"database\">Minutes Mention</mention>\nSee [Wiki](https://app.notion.com/p/uworbital/Software-Wiki-3d78a26d76778058a405fc0b1c1d416e#setup).\n```\n<page url=\"https://www.notion.so/3d78a26d76778058a405fc0b1c1d416e\">Keep Literal</page>\n```\n</content></page>"
         })
         .to_string();
 
         let parsed = parse_notion_fetch_output(&raw, "3d78a26d7677806da37bd1e6967daf9d");
         assert_eq!(parsed.title.as_deref(), Some("Software Home"));
         assert_eq!(parsed.children.len(), 2);
+        assert_eq!(parsed.children[0].title, "Software Wiki");
         assert!(parsed.data_sources.is_empty());
         assert_eq!(
             parsed.children[1].data_source_url.as_deref(),
@@ -4366,13 +5485,31 @@ data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",
 
         let (rewritten, count) =
             rewrite_mcp_markdown(&parsed.markdown, "Software/Software Home.md", &id_map);
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         assert!(rewritten.contains("[Software Wiki](Software%20Home/Software%20Wiki.md)"));
         assert!(
             rewritten.contains("[SW Meeting Minutes](Software%20Home/SW%20Meeting%20Minutes.md)")
         );
+        assert!(rewritten.contains("[Minutes Mention](Software%20Home/SW%20Meeting%20Minutes.md)"));
         assert!(rewritten.contains("[Wiki](Software%20Home/Software%20Wiki.md#setup)"));
         assert!(rewritten.contains("Keep Literal</page>"));
+
+        let ds_raw = json!({
+            "results": [{
+                "url": "https://app.notion.com/p/1234567890abcdef1234567890abcdef",
+                "Doc name": "Orbital Website Revamp",
+                "Last edited time": "2026-09-10T18:45:19.088Z"
+            }]
+        })
+        .to_string();
+        let (rows, csv) = parse_data_source_query_output(&ds_raw);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Orbital Website Revamp");
+        assert_eq!(
+            rows[0].last_edited_at.as_deref(),
+            Some("2026-09-10T18:45:19.088Z")
+        );
+        assert!(csv.unwrap().contains("Orbital Website Revamp"));
     }
 
     #[tokio::test]
@@ -4526,9 +5663,10 @@ data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",
             mcp_url,
             token: Some("test-bearer-token".to_owned()),
             token_file: None,
-            concurrency: 10,
+            concurrency: 4,
             rate_limit: 0,
             skip_db_rows: false,
+            refresh_dbs: false,
             max_depth: 6,
             max_pages: None,
             sections: None,
@@ -4537,6 +5675,7 @@ data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",
             fresh: true,
             cache_file: Some(cache_file),
             no_browser: true,
+            verbose: false,
         })
         .await
         .unwrap();
@@ -4557,6 +5696,220 @@ data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",
             .is_file());
         let index_md = fs::read_to_string(out_dir.join("INDEX.md")).unwrap();
         assert!(index_md.contains("Bracket Rev A"));
+    }
+
+    #[tokio::test]
+    async fn view_mode_sync_paginates_complete_rows_without_touching_rows_mode() {
+        let (listener, mcp_url) = match TcpListener::bind("[::1]:0").await {
+            Ok(l) => {
+                let port = l.local_addr().unwrap().port();
+                (l, format!("http://[::1]:{port}/mcp"))
+            }
+            Err(_) => {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = l.local_addr().unwrap().port();
+                (l, format!("http://127.0.0.1:{port}/mcp"))
+            }
+        };
+
+        let rows_mode_calls = Arc::new(AtomicUsize::new(0));
+        let coll_fetch_calls = Arc::new(AtomicUsize::new(0));
+        let rows_mode_calls_srv = Arc::clone(&rows_mode_calls);
+        let coll_fetch_calls_srv = Arc::clone(&coll_fetch_calls);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rows_mode_calls = Arc::clone(&rows_mode_calls_srv);
+                let coll_fetch_calls = Arc::clone(&coll_fetch_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let rpc: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+                    let id = rpc.get("id").and_then(Value::as_u64);
+
+                    if method == "notifications/initialized" {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+
+                    let resp_json = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": MCP_PROTOCOL_VERSION,
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-view-mcp", "version": "1.0" }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "notion-fetch", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } } },
+                                    { "name": "notion-query-data-sources", "inputSchema": { "type": "object", "properties": { "data": { "type": "object" } } } }
+                                ]
+                            }
+                        }),
+                        "tools/call" => {
+                            let tool = rpc["params"]["name"].as_str().unwrap_or("");
+                            if tool == "notion-fetch" {
+                                let target =
+                                    rpc["params"]["arguments"]["id"].as_str().unwrap_or("");
+                                if target.starts_with("collection://") {
+                                    coll_fetch_calls.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let text = if target.contains("f08be679") {
+                                    json!({
+                                        "title": "Business Meeting Notes",
+                                        "url": "https://app.notion.com/p/f08be679a9af44e2b805209831ac97c0",
+                                        "text": "<database url=\"https://app.notion.com/p/f08be679a9af44e2b805209831ac97c0\"><data-source url=\"collection://de21fe2d-3c32-46f9-b556-705f49044543\" database-url=\"https://app.notion.com/p/f08be679a9af44e2b805209831ac97c0\"/><views><view url=\"view://aa790fc5-c2a2-4d9b-9488-eb011c5c8916\">{\"dataSourceUrl\":\"collection://de21fe2d-3c32-46f9-b556-705f49044543\",\"type\":\"table\"}</view></views></database>"
+                                    })
+                                    .to_string()
+                                } else {
+                                    json!({ "title": "Row Page", "text": "<content>Notes</content>" }).to_string()
+                                };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "content": [{ "type": "text", "text": text }] }
+                                })
+                            } else {
+                                let data = &rpc["params"]["arguments"]["data"];
+                                if data["mode"].as_str() == Some("rows") {
+                                    rows_mode_calls.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let cursor = data.get("start_cursor").and_then(Value::as_str);
+                                let sc = if cursor.is_none() {
+                                    json!({
+                                        "results": [{
+                                            "url": "https://app.notion.com/p/11111111111111111111111111111111",
+                                            "Name": "Meeting 1"
+                                        }],
+                                        "has_more": true,
+                                        "next_cursor": "cursor-page-2"
+                                    })
+                                } else {
+                                    json!({
+                                        "results": [{
+                                            "url": "https://app.notion.com/p/22222222222222222222222222222222",
+                                            "Name": "Meeting 2"
+                                        }],
+                                        "has_more": false
+                                    })
+                                };
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": sc.to_string() }],
+                                        "structuredContent": sc
+                                    }
+                                })
+                            }
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+
+                    let sse = format!("event: message\ndata: {}\n\n", resp_json);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sess-v\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sidebar_path = tmp.path().join("sidebar.json");
+        fs::write(
+            &sidebar_path,
+            r#"{
+              "workspace": "uworbital",
+              "base_url": "https://app.notion.com/p/uworbital",
+              "sections": [{
+                "name": "Business",
+                "kind": "teamspace",
+                "roots": [{ "title": "Business Meeting Notes", "id": "f08be679a9af44e2b805209831ac97c0", "aliases": [] }]
+              }]
+            }"#,
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join("notiondata");
+        let cache_file = tmp.path().join("cache.json");
+
+        run_sync(SyncArgs {
+            out: out_dir.clone(),
+            sidebar_map: Some(sidebar_path),
+            mcp_url,
+            token: Some("test-token".to_owned()),
+            token_file: None,
+            concurrency: 2,
+            rate_limit: 0,
+            skip_db_rows: true,
+            refresh_dbs: false,
+            max_depth: 4,
+            max_pages: None,
+            sections: None,
+            no_frontmatter: false,
+            no_clean: false,
+            fresh: true,
+            cache_file: Some(cache_file),
+            no_browser: true,
+            verbose: false,
+        })
+        .await
+        .unwrap();
+
+        server.abort();
+
+        assert_eq!(rows_mode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(coll_fetch_calls.load(Ordering::Relaxed), 0);
+        let csv = fs::read_to_string(out_dir.join("Business/Business Meeting Notes.csv")).unwrap();
+        assert!(csv.contains("Meeting 1"));
+        assert!(csv.contains("Meeting 2"));
+    }
+
+    #[test]
+    fn formats_progress_bar_duration_and_utf8_truncation() {
+        assert_eq!(render_bar(0, 10, 10), "░░░░░░░░░░");
+        assert_eq!(render_bar(5, 10, 10), "█████░░░░░");
+        assert_eq!(render_bar(10, 10, 10), "██████████");
+        assert_eq!(render_bar(0, 0, 4), "████");
+
+        assert_eq!(format_duration_compact(Duration::from_secs(5)), "00:05");
+        assert_eq!(format_duration_compact(Duration::from_secs(252)), "04:12");
+        assert_eq!(format_duration_compact(Duration::from_secs(3720)), "1h02m");
+
+        assert_eq!(truncate_display("😂 Memes → Jokes", 8), "😂 Memes…");
+        assert_eq!(truncate_display("short", 10), "short");
+
+        let prog = SyncProgress::new(Instant::now(), 10, None, true);
+        prog.record_cache_hit();
+        prog.record_done("Mechanical", "Thermals", 5, true);
+        let status = prog.format_status(2, 120, None);
+        assert!(status.contains("1/15"));
+        assert!(status.contains("cache 1"));
+        assert!(status.contains("1 DBs"));
+        assert!(status.contains("Mechanical/Thermals"));
+
+        let paused = prog.format_status(2, 90, Some(Duration::from_secs(12)));
+        assert!(paused.contains("paused 12s"));
     }
 
     #[test]
