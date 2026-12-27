@@ -1,0 +1,26 @@
+[package]
+name = "notionextract"
+version = "0.1.0"
+edition = "2021"
+description = "Fast Notion MCP syncer and Markdown/CSV export normalizer for UW Orbital CentralizedNLP"
+
+[[bin]]
+name = "notionextract"
+path = "notionextract.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+percent-encoding = "2"
+rand = "0.8"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

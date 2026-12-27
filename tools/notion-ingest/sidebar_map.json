@@ -1,0 +1,139 @@
+{
+  "workspace": "uworbital",
+  "base_url": "https://app.notion.com/p/uworbital",
+  "sections": [
+    {
+      "name": "Business",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "Business Home", "id": "3f28a26d767780c187ffdb38eb3aa1c9", "aliases": [] },
+        { "title": "Business Task Board", "id": "9958a26d7677822dafc3014a47504d1e", "aliases": [] },
+        { "title": "Business Meeting Notes", "id": "f08be679a9af44e2b805209831ac97c0", "aliases": [] },
+        { "title": "Merch", "id": "3f38a26d767780fd8bacc1ddaf582111", "aliases": [] },
+        { "title": "Google Drive", "id": "3f28a26d7677805d9e14e1edb8de9ca8", "aliases": [] },
+        { "title": "Sponsorship (Business)", "id": "4168a26d7677807d9ec3d6226672c426", "aliases": [] },
+        { "title": "Finance Tracking Spreadsheet", "id": "4228a26d7677800bb072c254d692a532", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Mechanical",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "Mechanical Home", "id": "3d68a26d767780928ff3d78d51e237a1", "aliases": [] },
+        { "title": "Mechanical Task Board", "id": "cdca6896483d42778b0beb0aafd493ad", "aliases": [] },
+        { "title": "Machining Board", "id": "3af8a26d767780ceb769cfaccd5fa12a", "aliases": [] },
+        { "title": "Mech Team!", "id": "8b004dcb391940a9bf97fa859ec6959b", "aliases": [] },
+        { "title": "Mechanical Wiki", "id": "e4e7c0e2e66b45609aefac24dee514ff", "aliases": [] },
+        { "title": "Frequently Asked Questions", "id": "97a76fb6b36e422eabd27ab49cad7336", "aliases": [] },
+        { "title": "CUBICS Cycle", "id": "3d58a26d76778065a864ef2731878e48", "aliases": [] },
+        { "title": "Project Repository", "id": "9d460c466675408d8b663a8b0564fb50", "aliases": [] },
+        { "title": "Reports", "id": "5e43739455e34140b07a906f42704e7e", "aliases": [] },
+        { "title": "Fun Stuff!", "id": "9ef187fe772047db999bbe1916ad380e", "aliases": [] },
+        { "title": "Sponsorships", "id": "23bc3ccb17f24d258958bbf67c131fb5", "aliases": [] },
+        { "title": "Plans", "id": "a48fadcc6a154c598d1a51ea74a794df", "aliases": [] },
+        { "title": "Mechanical Inventory", "id": "ab6a45c2bc57408a828d7c0ca03f7d5e", "aliases": [] },
+        { "title": "Chassis Status", "id": "20b8a26d76778051bc4ec7571d14d9ad", "aliases": [] },
+        { "title": "Co-op Workspace", "id": "3598a26d767780e2916cc9adb3fb9769", "aliases": [] },
+        { "title": "Meeting Minutes CSDC-6", "id": "fecd04ad19054932baddd0b2dbe4e9dc", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Electrical",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "Electrical Home", "id": "ff78a26d767782fd86290184a7424bdc", "aliases": [] },
+        { "title": "Design Documentation", "id": "3d68a26d767780a9bd44fb6a1673c0af", "aliases": [] },
+        { "title": "Testing", "id": "3d68a26d7677802d95c7cb2d6f20ed8a", "aliases": [] },
+        { "title": "Fall 2026 Task Board", "id": "bc2c7356a3aa42e1b8ba4d6bb2894b44", "aliases": [] },
+        { "title": "Electrical Wiki", "id": "3d58a26d767780ac9274debf6bf0d35d", "aliases": [] },
+        { "title": "Knowledge Hub", "id": "3d68a26d76778047848eefcac38e31dc", "aliases": [] },
+        { "title": "Electrical Team Meeting Minutes", "id": "5caafc319c7b49e28513ea1a8bec5502", "aliases": [] },
+        { "title": "Standards and Policies", "id": "3d68a26d767780668a5eec79400d50b9", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Firmware",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "Firmware Home", "id": "3d78a26d767780cab871d9a79b216874", "aliases": [] },
+        { "title": "FW Meeting Minutes", "id": "99b1ff505d354a41ad42604ed2a3f10b", "aliases": [] },
+        { "title": "Firmware Wiki", "id": "3d78a26d767780cca890f4a97740be57", "aliases": [] },
+        { "title": "Firmware Research", "id": "3d78a26d76778082a19afa682e6c07a9", "aliases": [] },
+        { "title": "Firmware Learning", "id": "3d78a26d76778087bfaccb5267d9033f", "aliases": [] },
+        { "title": "Firmware Projects", "id": "3d78a26d767780a1864cd72cc5046e99", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Software",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "Software Home", "id": "3d78a26d7677806da37bd1e6967daf9d", "aliases": [] },
+        { "title": "SW Meeting Minutes", "id": "3d78a26d767780a88ac3e760c71eefbf", "aliases": [] },
+        { "title": "Software Wiki", "id": "3d78a26d76778058a405fc0b1c1d416e", "aliases": [] },
+        { "title": "Software Research", "id": "3d78a26d7677807b8e4aeaa55684e509", "aliases": [] },
+        { "title": "Software Learning", "id": "3d78a26d7677800ca5c0cc6bce14a64f", "aliases": [] },
+        { "title": "Software Coop", "id": "3d78a26d7677806eb1ceece636f6c824", "aliases": [] },
+        { "title": "Software Leads", "id": "3d78a26d76778090ae21ca26cd414b90", "aliases": [] }
+      ]
+    },
+    {
+      "name": "GNC",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "GNC Home", "id": "3ea8a26d767780aa9c7ef87b30cec9f8", "aliases": [] },
+        { "title": "Mission & Goals", "id": "3ea8a26d7677813298faf86b8e8950fd", "aliases": [] },
+        { "title": "GNC Task Board", "id": "5b0633d235b04ad39521eb8a3740bf81", "aliases": [] },
+        { "title": "Meetings Minutes", "id": "7edd208917424525baadb90b402f52b9", "aliases": [] },
+        { "title": "GNC Wiki (Docs)", "id": "3ea8a26d76778082bf62e1ec48b5f08c", "aliases": [] },
+        { "title": "Future Work", "id": "3ea8a26d76778122a0dbcde974adb322", "aliases": [] },
+        { "title": "GNC Page Directory", "id": "3ea8a26d767781578ec0cfeddfadbbf2", "aliases": [] },
+        { "title": "Team Roles, Contacts & Handover", "id": "3ea8a26d76778145afd6cd1a8ddde7dd", "aliases": [] },
+        { "title": "Glossary, Conventions & Units", "id": "3ea8a26d767781eeba67f0c7d0471e90", "aliases": [] }
+      ]
+    },
+    {
+      "name": "General",
+      "kind": "teamspace",
+      "roots": [
+        { "title": "UW Orbital Home", "id": "f55d578556ec41c6b0fe0ab482199aea", "aliases": [] },
+        { "title": "Integration", "id": "93aa76619a7c4f71a20dbd57d9ba36a2", "aliases": [] },
+        { "title": "Orbital Team Wiki", "id": "0537bfaf06744740ab80cf2ebcffe3e6", "aliases": [] },
+        { "title": "Proposal Tracker", "id": "3f38a26d76778065ad1cf743041429d6", "aliases": [] },
+        { "title": "[WIP] Team Policies", "id": "4398a26d767780e2bafbc3d949f515a6", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Archive",
+      "kind": "teamspace",
+      "roots": []
+    },
+    {
+      "name": "DDRAM",
+      "kind": "teamspace",
+      "roots": []
+    },
+    {
+      "name": "Combustion Dynamics Lab",
+      "kind": "teamspace",
+      "roots": []
+    },
+    {
+      "name": "Shared",
+      "kind": "shared",
+      "roots": [
+        { "title": "Firmware & Software", "id": "a613c4aaa36449969010cabba2fc329d", "aliases": [] },
+        { "title": "[ARCHIVE] Weather Balloon Project", "id": "639f7cd371de4352afc222d9150fdb7c", "aliases": [] },
+        { "title": "Remote Flashing Guide", "id": "75acfd765c454711984837fa39d90a34", "aliases": [] }
+      ]
+    },
+    {
+      "name": "Private",
+      "kind": "private",
+      "roots": [
+        { "title": "1:1 notes", "id": "26b8a26d7677809ab172f809271b233d", "aliases": [] },
+        { "title": "Scratchpad", "id": "26b8a26d7677801d9bbec8153daafac6", "aliases": [] },
+        { "title": "Getting Started on Mobile", "id": "26b8a26d7677803a9542e4952c166ea1", "aliases": [] }
+      ]
+    }
+  ]
+}

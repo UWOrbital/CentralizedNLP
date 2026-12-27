@@ -1,0 +1,85 @@
+Area,Assignee,Last Edited,Priority,Status,Task,Type,date:Due:is_datetime,url,userDefined:ID
+,,2026-12-02T02:37:12.634Z,,,Magnetometer modelling,,0,https://app.notion.com/p/42a8a26d767780a5b800f16041e8dc7f,93
+Sensors,"[""user://3ebd872b-594c-8131-9a68-0002cd80c1ba""]",2026-11-28T03:10:05.466Z,P2 Medium,To Do,\[Beginner\] Sun sensor coverage map and orbit Monte Carlo,Implementation,0,https://app.notion.com/p/4258a26d76778183a910f92072c4fca0,92
+Flight Software,,2026-11-11T07:22:42.065Z,P1 High,Backlog,First flight algorithms in C: B-dot and Sun-tracking,Implementation,0,https://app.notion.com/p/4158a26d76778100849ef016f35ad18a,83
+Modes & FDIR,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Navigation task: uplinked command validation,Implementation,0,https://app.notion.com/p/4158a26d767781078201c0a9255894af,75
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,STK scenario for Hyperion and both ground stations,Implementation,0,https://app.notion.com/p/4158a26d767781078a6efd07127b8149,79
+Sensors,,2026-11-11T07:22:42.065Z,P1 High,To Do,\[Beginner\] Coarse sun sensor (photodiode) model,Implementation,0,https://app.notion.com/p/4158a26d767781199df6dbb06b5c552d,55
+Testing & HITL,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,STEVE test on the laser rig with the OBC in the loop,Test,0,https://app.notion.com/p/4158a26d7677811cbd52e24e8e64fb26,86
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] Ground station pass analysis at the minimum elevation angle,Research,0,https://app.notion.com/p/4158a26d76778126abc3e2693b4a1ea9,59
+Control,,2026-11-11T07:22:42.065Z,P1 High,Backlog,"Guidance block: nadir, zenith and station tracking targets",Implementation,0,https://app.notion.com/p/4158a26d76778137b265c14c196d7a15,71
+Hardware,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Coarse sun sensor calibration rig,Implementation,0,https://app.notion.com/p/4158a26d76778141b3a2dbf580a76386,88
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Ground station antenna tracking angles from SGP4,Implementation,0,https://app.notion.com/p/4158a26d767781429964d93be3b069f1,81
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Onboard clock and time-correction model,Implementation,0,https://app.notion.com/p/4158a26d767781449b5dc9cfc2cb171b,76
+Testing & HITL,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Pivot platform closed-loop pointing test plan,Test,0,https://app.notion.com/p/4158a26d767781559247e9badebc0ce0,85
+Testing & HITL,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Processor-in-the-loop test setup,Test,0,https://app.notion.com/p/4158a26d7677815596b7d3cfa5680ea6,84
+Flight Software,,2026-11-11T07:22:42.065Z,P1 High,Backlog,"GNC Manager C skeleton with Determination, Control and Navigation tasks",Implementation,0,https://app.notion.com/p/4158a26d76778156af44e62d3be8564e,82
+Control,,2026-11-11T07:22:42.065Z,P1 High,Backlog,Hand-over to STEVE fine pointing and search pattern,Design,0,https://app.notion.com/p/4158a26d7677815bb0bfff128e81bb99,72
+Simulation,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] Torque-free rigid body check of the dynamics model,Test,0,https://app.notion.com/p/4158a26d7677816c8bdace1268e75e7c,57
+Estimation,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Use the laser line of sight as an MEKF measurement,Design,0,https://app.notion.com/p/4158a26d767781729078ee63c36d2b2f,74
+Control,"[""user://26ed872b-594c-8112-bddd-0002b2292be8""]",2026-11-27T01:32:53.056Z,P1 High,In Progress,Reaction wheel allocation with null-space speed bias,Implementation,0,https://app.notion.com/p/4158a26d767781778401edcdb6770223,68
+Simulation,,2026-11-11T07:22:42.065Z,P0 Critical,To Do,Update init.m to flight hardware values,Bug,0,https://app.notion.com/p/4158a26d76778179b4fcfbe7ba352305,67
+Sensors,,2026-11-11T07:22:42.065Z,P1 High,Backlog,Payload camera (STEVE) sensor model,Implementation,0,https://app.notion.com/p/4158a26d7677817ba397fb695c0058c4,65
+Simulation,,2026-11-11T07:22:42.065Z,P3 Low,Backlog,Play back Simulink attitude histories in STK,Implementation,0,https://app.notion.com/p/4158a26d7677817d963ee222510aaa7e,80
+Docs & Process,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,Update GNC design architecture page with the DET/CTRL/NAV split,Documentation,0,https://app.notion.com/p/4158a26d767781808c50e38a2e289c07,90
+Orbit,,2026-11-27T02:56:46.084Z,P1 High,To Do,\[Beginner\] Orbital lifetime and de-orbit estimate Model,Research,0,https://app.notion.com/p/4158a26d7677818dbf64d6fd068d628f,61
+Hardware,,2026-11-11T07:22:42.065Z,P0 Critical,To Do,Magnetorquer spec and CAD package for Velatron,Documentation,0,https://app.notion.com/p/4158a26d76778190af03e6171734eee1,87
+Control,,2026-11-11T07:22:42.065Z,P1 High,Backlog,STEVE fine pointing loop in Simulink,Implementation,0,https://app.notion.com/p/4158a26d76778199b30ef50870950080,73
+Requirements,,2026-11-11T07:22:42.065Z,P1 High,Backlog,QEYnet acquisition margin analysis,Design,0,https://app.notion.com/p/4158a26d7677819da007dd77130085a1,77
+Sensors,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] VN-100 bench noise characterization (Allan variance),Test,0,https://app.notion.com/p/4158a26d7677819da42dc8f4ebbc976f,62
+Control,,2026-11-11T07:22:42.065Z,P0 Critical,Backlog,Sun-tracking safe mode controller,Implementation,0,https://app.notion.com/p/4158a26d7677819dbd41c5818b3eb1ce,70
+Orbit,"[""user://3cfd872b-594c-812e-8b23-000252336bfd""]",2026-12-02T02:14:00.032Z,P2 Medium,In Progress,\[Beginner\] Magnetic field model comparison (dipole vs IGRF vs WMM),Research,0,https://app.notion.com/p/4158a26d767781a7afcee1cf96cc2bd1,58
+Sensors,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Earth albedo model for the coarse sun sensors,Implementation,0,https://app.notion.com/p/4158a26d767781aa8a07c12c27fd2c83,64
+Simulation,,2026-11-11T07:22:42.065Z,P3 Low,To Do,\[Beginner\] Simulink signal logging and plotting standard,Implementation,0,https://app.notion.com/p/4158a26d767781bf94abc596acf93a68,63
+Docs & Process,,2026-11-11T07:22:42.065Z,P3 Low,Backlog,In-orbit commissioning procedure draft,Documentation,0,https://app.notion.com/p/4158a26d767781cc844cf6799a63d453,89
+Actuators,,2026-11-11T07:22:42.065Z,P0 Critical,To Do,Actuator saturation and coil-off duty in actuators.slx,Implementation,0,https://app.notion.com/p/4158a26d767781d0af58f1c81820dd9d,66
+Requirements,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] Hand calculation of disturbance torques,Design,0,https://app.notion.com/p/4158a26d767781d0bb8cce32e9cfcb1f,60
+Simulation,,2026-11-11T07:22:42.065Z,P1 High,To Do,\[Beginner\] Quaternion utility library with unit tests,Implementation,0,https://app.notion.com/p/4158a26d767781d8890cce2f3fa28416,56
+Modes & FDIR,,2026-11-11T07:22:42.065Z,P2 Medium,Backlog,Fault injection scenarios for FDIR verification,Test,0,https://app.notion.com/p/4158a26d767781da81eaf902159f7e01,78
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] Sun position (ephemeris) block,Implementation,0,https://app.notion.com/p/4158a26d767781dc82b1d2fd2a08b2b8,54
+Control,,2026-11-22T00:36:35.793Z,P1 High,Backlog,Gyroscopic compensation and slew rate limit in the PD controller,Implementation,0,https://app.notion.com/p/4158a26d767781e2bd17f80b0b1a7da6,69
+Orbit,,2026-11-11T07:22:42.065Z,P2 Medium,To Do,\[Beginner\] Eclipse (shadow) model block,Implementation,0,https://app.notion.com/p/4158a26d767781f6a4c1d12b9425377c,53
+Docs & Process,"[""user://3eed872b-594c-8196-a045-00020c1a0199""]",2026-11-18T01:02:36.260Z,P2 Medium,In Progress,Define GPS work for our future GPS model,Research,0,https://app.notion.com/p/3f28a26d767780a3a7bbcd575eae065d,51
+Modes & FDIR,,2026-09-30T05:32:30.538Z,P0 Critical,In Progress,Define ADCS modes and CONOPS,Design,0,https://app.notion.com/p/3ea8a26d767781018cf7f31e9a37d154,13
+Flight Software,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Code generation pipeline (Simulink to C),Implementation,0,https://app.notion.com/p/3ea8a26d76778107b846e6b491713449,44
+Simulation,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Rewrite gnc-sim-and-controls README for the 2026 model,Documentation,0,https://app.notion.com/p/3ea8a26d767781089685f1080d5655c5,6
+Testing & HITL,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:08:44.762Z,P2 Medium,In Progress,Characterise how HITL GNC sim is going to work,Design,0,https://app.notion.com/p/3ea8a26d76778109b9eef9c0323a6bed,45
+Sensors,,2026-09-29T04:22:20.696Z,P1 High,Backlog,VN-100 inertial sensor modelling,Implementation,0,https://app.notion.com/p/3ea8a26d7677810eb1fbc90cba5968f5,29
+Sensors,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Sensor calibration procedures,Test,0,https://app.notion.com/p/3ea8a26d76778115830ec783fa1a6a79,47
+Requirements,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:12:16.227Z,P1 High,Done,Pointing and knowledge error budget,Design,0,https://app.notion.com/p/3ea8a26d7677811aad7fdffb250e7cbb,14
+Requirements,"[""user://3ebd872b-594c-813f-8ac5-0002317fb6da""]",2026-11-11T07:08:16.846Z,P0 Critical,Done,Resolve actuator-redundancy requirement vs 3-wheel design,Design,0,https://app.notion.com/p/3ea8a26d76778123885ad145737b951f,12
+Sensors,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:15:36.897Z,P1 High,Done,STEVE go / no-go decision,Design,0,https://app.notion.com/p/3ea8a26d767781259e1fd88299c52e56,18
+Actuators,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,High-fidelity reaction wheel model,Implementation,0,https://app.notion.com/p/3ea8a26d76778128882edeebfaae933a,28
+Requirements,,2026-09-29T04:22:20.696Z,P1 High,Backlog,Disturbance torque and momentum budget,Design,0,https://app.notion.com/p/3ea8a26d767781288be5f13babdb838f,15
+Estimation,,2026-09-29T04:22:20.696Z,P0 Critical,Backlog,Sensor fusion Kalman filter (MEKF) in ads.slx,Implementation,0,https://app.notion.com/p/3ea8a26d7677812ea94dc440885dd839,36
+Simulation,,2026-09-29T04:22:20.696Z,P1 High,To Do,Fix gravity-gradient torque (normalize() + body-frame rotation),Bug,0,https://app.notion.com/p/3ea8a26d7677813080d2db864f309e57,24
+Control,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Validate momentum dumping on the new reaction wheels,Test,0,https://app.notion.com/p/3ea8a26d767781378ad3f1fe1ffb577e,40
+Modes & FDIR,,2026-09-30T05:31:30.279Z,P1 High,In Progress,Mode manager / state machine,Implementation,0,https://app.notion.com/p/3ea8a26d76778137a73ef11acaf6558d,41
+Control,,2026-11-27T01:38:00.140Z,P1 High,Backlog,Attitude control law,Design,0,https://app.notion.com/p/3ea8a26d7677813bae91d36c440158d0,37
+Simulation,,2026-09-30T05:31:14.677Z,P1 High,Backlog,Implement reference frames used in physical modelling,Implementation,0,https://app.notion.com/p/3ea8a26d76778151981df8da12c6ba98,23
+Requirements,,2026-10-04T23:14:18.562Z,P0 Critical,To Do,"Analysis of mission, payload and target orbit",Research,0,https://app.notion.com/p/3ea8a26d76778156bd7acc02a8b1100d,10
+Hardware,,2026-09-29T04:22:20.696Z,P1 High,To Do,"Document hardware baseline (what is bought, specs, datasheets)",Documentation,0,https://app.notion.com/p/3ea8a26d7677815bab45cfd6f925efbd,16
+Hardware,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:11:55.508Z,P2 Medium,Done,Magnetorquer Test Rig - Electrical,Implementation,0,https://app.notion.com/p/3ea8a26d76778161b6dff7019879b9a0,49
+Simulation,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:12:32.223Z,P1 High,Done,Reorganize the GNC GitHub,Admin,0,https://app.notion.com/p/3ea8a26d7677816fa97cd79a9633bf5f,5
+Actuators,"[""user://285d872b-594c-8175-9a0b-0002fbd6831b""]",2026-11-27T01:35:11.942Z,P2 Medium,In Review,Magnetorquer and EMI requirements validation,Design,0,https://app.notion.com/p/3ea8a26d76778172afa1eeb6d5d67d06,20
+Control,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985"",""user://2a3d872b-594c-81e8-9173-0002511fe31c""]",2026-11-11T07:29:40.390Z,P0 Critical,In Progress,Detumbling mode (B-dot),Implementation,0,https://app.notion.com/p/3ea8a26d767781758fbdc213e90f07a1,35
+Sensors,"[""user://285d872b-594c-8175-9a0b-0002fbd6831b""]",2026-12-02T02:38:11.949Z,P2 Medium,Backlog,"Magnetometer model (noise, bias, MTQ interference)",Implementation,0,https://app.notion.com/p/3ea8a26d76778180a1f5eabe4c0548f0,30
+Testing & HITL,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-27T01:36:29.404Z,P2 Medium,In Progress,Monte Carlo campaign for detumble and pointing,Test,0,https://app.notion.com/p/3ea8a26d7677818292f9e0eba1833752,46
+Simulation,,2026-09-29T04:22:20.696Z,P2 Medium,To Do,Move PID integral gain into init.m (currently hardcoded),Bug,0,https://app.notion.com/p/3ea8a26d767781838f36fa5835879635,25
+Flight Software,,2026-09-29T04:22:20.696Z,P1 High,Backlog,Define GNC to OBC interface (ICD),Design,0,https://app.notion.com/p/3ea8a26d7677818a90f0cdafa837451f,19
+Sensors,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Review sun sensor model against SS210 datasheet,Test,0,https://app.notion.com/p/3ea8a26d7677818b9fa9c2e53edbef1e,31
+Sensors,,2026-09-29T04:22:20.696Z,P1 High,Backlog,Selection rationale for new magnetometer and IMU,Research,0,https://app.notion.com/p/3ea8a26d7677818e9ed8ec2d27c28de5,17
+Requirements,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:12:09.010Z,P0 Critical,In Progress,Write 2026 GNC requirements baseline,Design,0,https://app.notion.com/p/3ea8a26d767781aba319dfbd283b9f6c,11
+Simulation,,2026-11-27T01:37:02.567Z,P2 Medium,Backlog,"Salvage legacy branches (frames, eclipse, orbit EKF) into main",Implementation,0,https://app.notion.com/p/3ea8a26d767781b4943fff6958cec91b,33
+Actuators,"[""user://3ebd872b-594c-813f-8ac5-0002317fb6da""]",2026-11-11T14:43:07.421Z,P1 High,In Progress,Characterize and model the new reaction wheels,Implementation,0,https://app.notion.com/p/3ea8a26d767781b9ba0ffe5814391aea,27
+Control,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:13:16.387Z,P1 High,In Review,Momentum dumping simulation,Implementation,0,https://app.notion.com/p/3ea8a26d767781c7bae2eec46e8e1125,39
+Control,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-11-11T07:11:48.693Z,P1 High,Done,Pointing modes development,Implementation,0,https://app.notion.com/p/3ea8a26d767781c89019c21ef689e826,38
+Actuators,"[""user://3ebd872b-594c-8131-9a68-0002cd80c1ba""]",2026-11-27T01:35:50.641Z,P1 High,Done,New magnetorquer sizing sheet,Design,0,https://app.notion.com/p/3ea8a26d767781ca9752f62f9ca568f9,21
+Simulation,,2026-09-29T04:22:20.696Z,P3 Low,Backlog,Simulink visualisation,Implementation,0,https://app.notion.com/p/3ea8a26d767781cb8ae8c03bba7bc66c,34
+Requirements,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Iterative design analysis for QEYnet payload,Research,0,https://app.notion.com/p/3ea8a26d767781cfa1ded93c24d29a2b,22
+Orbit,"[""user://3ead872b-594c-8159-9f1c-00024b08b8f0""]",2026-11-27T01:36:46.013Z,P2 Medium,In Progress,TLE + SGP4 Algo Research for Orbital Model,Test,0,https://app.notion.com/p/3ea8a26d767781d085d6c71ff417fe22,32
+Simulation,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,Single source of truth for sim parameters,Implementation,0,https://app.notion.com/p/3ea8a26d767781d5a0fcc591468e73b0,26
+Hardware,,2026-09-29T04:22:20.696Z,P2 Medium,Done,Magnetorquer Test Rig - Structure,Implementation,0,https://app.notion.com/p/3ea8a26d767781db8fd8c672f7eff46a,50
+Docs & Process,"[""user://4dda6ce8-7cb9-41dd-990e-78c9533ee985""]",2026-10-04T23:11:23.686Z,P0 Critical,To Do,Triage every item on the Needs Recheck page,Admin,0,https://app.notion.com/p/3ea8a26d767781e1983ac219a79f641b,1
+Modes & FDIR,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,FDIR design,Design,0,https://app.notion.com/p/3ea8a26d767781e88defe9d8328665fc,42
+Hardware,,2026-09-29T04:22:20.696Z,P2 Medium,Backlog,3-axis Helmholtz cage,Implementation,0,https://app.notion.com/p/3ea8a26d767781f7a976fde57e32a901,48
