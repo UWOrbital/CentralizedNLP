@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbital-nlp"
+version = "0.1.0"
+description = "Compact, CPU-friendly, continual-learning Notion NLP and grounded QA engine for UW Orbital"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "llama-cpp-python>=0.3",
+    "numpy>=1.26,<3",
+    "onnxruntime>=1.19",
+    "psutil>=6.0",
+    "tokenizers>=0.20",
+]
+
+[project.optional-dependencies]
+train = [
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "gguf>=0.17",
+    "onnx>=1.16",
+    "onnxscript>=0.1",
+    "peft>=0.13",
+    "safetensors>=0.4",
+    "sentence-transformers>=3.2",
+    "sentencepiece>=0.2",
+    "transformers>=4.46",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+orbital-nlp = "orbital_nlp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["orbital_nlp*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
